@@ -351,6 +351,53 @@ func TestRunStopsOnContext(t *testing.T) {
 	}
 }
 
+// TestRunStopsMidRun cancels while Run waits on the tick timer: it must return
+// promptly and stop ticking (a leaked timer would fire without an owner).
+func TestRunStopsMidRun(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- h.e.Run(ctx) }()
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != context.Canceled {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not return after cancel")
+	}
+	ticks := h.e.Tick()
+	time.Sleep(3 * 50 * time.Millisecond)
+	if h.e.Tick() != ticks {
+		t.Fatal("engine kept ticking after Run returned")
+	}
+}
+
+// TestCatchUpTickSchedule pins the absolute-deadline maths: a slow tick is
+// caught up on the next iteration, so 100 late ticks still land on the grid.
+func TestCatchUpTickSchedule(t *testing.T) {
+	const period = 50 * time.Millisecond
+	start := time.Unix(1_000_000, 0)
+	next := nextTick(start, period, start.Add(150*time.Millisecond))
+	if want := start.Add(period); !next.Equal(want) {
+		t.Fatalf("after a 150ms tick next = +%v, want +%v", next.Sub(start), want.Sub(start))
+	}
+	next = start
+	for i := 1; i <= 100; i++ {
+		next = nextTick(next, period, next.Add(10*time.Millisecond))
+	}
+	if want := start.Add(100 * period); !next.Equal(want) {
+		t.Fatalf("after 100 late ticks next = +%v, want +%v (schedule drift)", next.Sub(start), want.Sub(start))
+	}
+	// More than a second behind cannot be caught up: reset to now.
+	behind := start.Add(2 * time.Second)
+	if got := nextTick(start, period, behind); !got.Equal(behind) {
+		t.Fatalf("2s behind: next = %v, want now %v", got, behind)
+	}
+}
+
 func TestMoveBeforeHelloDropsSession(t *testing.T) {
 	h := newHarness(t)
 	c := h.addClient()

@@ -34,6 +34,10 @@ type txBatch struct {
 	// sendmmsg calls that returned an error.
 	dropped atomic.Uint64
 	errs    atomic.Uint64
+	// POLLOUT backpressure: how often a full socket made the worker wait and
+	// how long those waits took in total.
+	waits     atomic.Uint64
+	waitNanos atomic.Uint64
 }
 
 type linuxWorker struct {
@@ -242,7 +246,10 @@ send:
 		}
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
 		for !a.closed.Load() {
+			t0 := time.Now()
 			ready, err := unix.Poll(pfd, pollMillis)
+			b.waits.Add(1)
+			b.waitNanos.Add(uint64(time.Since(t0)))
 			if err != nil && err != unix.EINTR {
 				b.errs.Add(1)
 				break send
@@ -271,6 +278,20 @@ func (a *LinuxUDPAdapter) SendStats() (dropped, errs uint64) {
 		}
 	}
 	return dropped, errs
+}
+
+// SendWaitStats returns how many times a full socket made a worker wait for
+// POLLOUT and the total nanoseconds spent in those waits, summed over every
+// worker and port.
+func (a *LinuxUDPAdapter) SendWaitStats() (waits, nanos uint64) {
+	for w := range a.workers {
+		for s := range a.workers[w].batches {
+			b := &a.workers[w].batches[s]
+			waits += b.waits.Load()
+			nanos += b.waitNanos.Load()
+		}
+	}
+	return waits, nanos
 }
 
 // recvLoop reads one socket with recvmmsg until Close.

@@ -104,6 +104,7 @@ func run() error {
 	}
 
 	if cfg.pprofAddr != "" {
+		runtime.SetBlockProfileRate(1000)
 		ln, err := net.Listen("tcp", cfg.pprofAddr)
 		if err != nil {
 			return fmt.Errorf("pprof listen on %s: %w", cfg.pprofAddr, err)
@@ -131,8 +132,11 @@ func run() error {
 	defer stopOnCancel()
 
 	defer func() {
-		if dropped, errs := tx.SendStats(); dropped > 0 || errs > 0 {
-			log.Printf("send pressure: %d datagrams dropped, %d send errors", dropped, errs)
+		dropped, errs := tx.SendStats()
+		waits, waitNanos := tx.SendWaitStats()
+		if dropped > 0 || errs > 0 || waits > 0 {
+			log.Printf("send pressure: %d datagrams dropped, %d send errors, %d POLLOUT waits totalling %d ms",
+				dropped, errs, waits, waitNanos/1e6)
 		}
 	}()
 

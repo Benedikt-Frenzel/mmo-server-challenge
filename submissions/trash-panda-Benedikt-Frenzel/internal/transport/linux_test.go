@@ -144,6 +144,9 @@ func TestLinuxUDPIntegration(t *testing.T) {
 	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
 		t.Fatalf("SendStats after a normal send = (%d, %d), want (0, 0)", dropped, errs)
 	}
+	if waits, nanos := a.SendWaitStats(); waits != 0 || nanos != 0 {
+		t.Fatalf("SendWaitStats after a normal send = (%d, %d), want (0, 0)", waits, nanos)
+	}
 
 	// Ack it, then say goodbye.
 	ack, _ := protocol.AppendDataHeader(nil, sid, 2, 0, 2, 0, 1)
@@ -244,6 +247,12 @@ func TestLinuxSendBatchBackpressure(t *testing.T) {
 			}
 			if dropped, errs := a.SendStats(); dropped != wantDropped || errs != 0 {
 				t.Fatalf("SendStats = (%d, %d), want (%d, 0)", dropped, errs, wantDropped)
+			}
+			// The full socket forced at least one POLLOUT wait that really
+			// slept (otherwise the counters would be useless).
+			waits, nanos := a.SendWaitStats()
+			if waits == 0 || nanos == 0 {
+				t.Fatalf("SendWaitStats = (%d, %d), want at least one timed wait", waits, nanos)
 			}
 		})
 	}

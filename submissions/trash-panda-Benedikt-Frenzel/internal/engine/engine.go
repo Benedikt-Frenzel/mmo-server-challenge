@@ -7,6 +7,7 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"log"
 	"math"
 	"runtime"
 	"strconv"
@@ -265,19 +266,60 @@ func (e *Engine) Close() {
 	})
 }
 
-// Run drives StepTick at the configured tick rate until ctx is done.
+// Run drives StepTick at the configured tick rate until ctx is done. Ticks run
+// on absolute deadlines, so a slow tick is followed by catch-up instead of a
+// permanent drift; more than a second behind resets the schedule.
 func (e *Engine) Run(ctx context.Context) error {
 	defer e.Close()
-	t := time.NewTicker(time.Second / time.Duration(e.cfg.TickRate))
-	defer t.Stop()
+	period := time.Second / time.Duration(e.cfg.TickRate)
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	<-timer.C // Reset is only safe on a stopped, drained timer.
+	next := time.Now().Add(period)
+	report := time.Now()
+	var sum, worst time.Duration
+	var ticks, late int
 	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case now := <-t.C:
-			e.StepTick(now)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
+		if wait := time.Until(next); wait > 0 {
+			timer.Reset(wait)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+		start := time.Now()
+		e.StepTick(start)
+		d := time.Since(start)
+		sum += d
+		ticks++
+		if d > worst {
+			worst = d
+		}
+		if d > 50*time.Millisecond {
+			late++
+		}
+		if now := time.Now(); now.Sub(report) >= 5*time.Second {
+			log.Printf("tick %d | players %d | avg %.2fms | worst %.2fms | late %d",
+				e.tick, len(e.active), float64(sum.Microseconds())/float64(ticks)/1e3,
+				float64(worst.Microseconds())/1e3, late)
+			sum, worst, ticks, late, report = 0, 0, 0, 0, now
+		}
+		next = nextTick(next, period, time.Now())
 	}
+}
+
+// nextTick advances the deadline like crates/server/src/game.rs:1570-1578: keep
+// the 20 Hz grid when slightly behind, give up on catching up past one second.
+func nextTick(next time.Time, period time.Duration, now time.Time) time.Time {
+	next = next.Add(period)
+	if now.Sub(next) > time.Second {
+		return now
+	}
+	return next
 }
 
 // Tick returns the current tick number.
