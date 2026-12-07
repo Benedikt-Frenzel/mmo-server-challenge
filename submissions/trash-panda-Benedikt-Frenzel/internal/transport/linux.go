@@ -261,6 +261,11 @@ func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 			continue
 		}
 		for {
+			// A busy socket always has another batch ready; without this a
+			// shutdown would wait for the flood to stop.
+			if a.closed.Load() {
+				return
+			}
 			for i := range msgs {
 				msgs[i].Hdr.Name = (*byte)(unsafe.Pointer(&names[i]))
 				msgs[i].Hdr.Namelen = uint32(unix.SizeofSockaddrInet4)
@@ -279,6 +284,9 @@ func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 				break
 			}
 			for i := 0; i < n; i++ {
+				if msgs[i].Hdr.Flags&unix.MSG_TRUNC != 0 {
+					continue // larger than DGramMax: the prefix is not a valid frame
+				}
 				a.onDatagram(sock, rawAddr(&names[i]), bufs[i][:msgs[i].Len])
 			}
 		}

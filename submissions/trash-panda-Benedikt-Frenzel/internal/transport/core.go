@@ -24,6 +24,12 @@ const (
 
 	// seg and nseg are u8: 255 datagrams is the most a snapshot can name.
 	maxSegs = 255
+
+	// Admission and per-shard inbound bounds: a flood can never grow the
+	// session table or the receive arena without limit.
+	maxSessionsDefault = 65536
+	inEventsMax        = 8192
+	inBytesMax         = 1 << 20
 )
 
 // inbound is the receive arena: the receive goroutines copy frame payloads
@@ -33,6 +39,7 @@ const (
 type inbound struct {
 	mu     sync.Mutex
 	events []InboundEvent
+	spare  []InboundEvent
 	arenas [2][]byte
 	write  int
 }
@@ -51,14 +58,17 @@ func (in *inbound) push(kind EventKind, session uint32, opcode uint8, payload []
 	in.mu.Unlock()
 }
 
+// drain swaps the queued events out under the lock, then copies them into dst
+// outside it, so the receive goroutine never waits on the consumer.
 func (in *inbound) drain(dst []InboundEvent) []InboundEvent {
 	in.mu.Lock()
-	dst = append(dst, in.events...)
-	in.events = in.events[:0]
+	evs := in.events
+	in.events = in.spare[:0]
+	in.spare = evs
 	in.write ^= 1
 	in.arenas[in.write] = in.arenas[in.write][:0]
 	in.mu.Unlock()
-	return dst
+	return append(dst, evs...)
 }
 
 // shard is one socket's slice of the session table. Session IDs carry the
@@ -115,12 +125,17 @@ type pendingFrame struct {
 // reassembly, resend and timeout. Adapters supply the clock, the immediate
 // send path (handshake replies, BYE) and the batched tick send path.
 type core struct {
-	shards [MaxPorts]shard
-	nextID atomic.Uint32
-	secret [32]byte
-	now    func() time.Time
-	send   func(sock int, to Addr, d []byte)
-	emit   func(worker, sock int, to Addr, d []byte)
+	shards   [MaxPorts]shard
+	nextID   atomic.Uint32
+	admitted atomic.Int32
+	secret   [32]byte
+	now      func() time.Time
+	send     func(sock int, to Addr, d []byte)
+	emit     func(worker, sock int, to Addr, d []byte)
+
+	maxSessions int
+	inEventsMax int
+	inBytesMax  int
 
 	// Per fan-out worker packing scratch; a worker is one goroutine at a time.
 	scratch  [][]byte
@@ -135,10 +150,13 @@ type core struct {
 
 func newCore(workers, sockets int, now func() time.Time, send func(int, Addr, []byte), emit func(int, int, Addr, []byte)) *core {
 	c := &core{
-		secret: newSecret(),
-		now:    now,
-		send:   send,
-		emit:   emit,
+		secret:      newSecret(),
+		now:         now,
+		send:        send,
+		emit:        emit,
+		maxSessions: maxSessionsDefault,
+		inEventsMax: inEventsMax,
+		inBytesMax:  inBytesMax,
 	}
 	for i := 0; i < sockets; i++ {
 		sh := &c.shards[i]
@@ -202,6 +220,42 @@ func (c *core) sessionCount() int {
 	return n
 }
 
+// SetMaxSessions caps how many sessions the transport admits across all
+// sockets. It must be called before traffic arrives.
+func (c *core) SetMaxSessions(n int) {
+	if n < 1 {
+		n = maxSessionsDefault
+	}
+	c.maxSessions = n
+}
+
+// tryAdmit reserves one admission slot, or reports that the shared budget is
+// full.
+func (c *core) tryAdmit() bool {
+	for {
+		n := c.admitted.Load()
+		if int(n) >= c.maxSessions {
+			return false
+		}
+		if c.admitted.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
+func (c *core) releaseAdmission() { c.admitted.Add(-1) }
+
+// inboundFull reports whether a datagram of n bytes would cross the shard's
+// inbound bounds. Such a datagram is dropped whole, before its reliable
+// messages are acked or delivered.
+func (c *core) inboundFull(sh *shard, n int) bool {
+	in := &sh.in
+	in.mu.Lock()
+	full := len(in.events)+n/3+1 > c.inEventsMax || len(in.arenas[in.write])+n > c.inBytesMax
+	in.mu.Unlock()
+	return full
+}
+
 // onDatagram handles one received datagram. sock identifies the socket it
 // arrived on; one goroutine owns each socket.
 func (c *core) onDatagram(sock int, from Addr, d []byte) {
@@ -259,6 +313,10 @@ func (c *core) onConnect(sock int, from Addr, d []byte) {
 		delete(sh.sessions, id)
 		delete(sh.peers, from)
 	}
+	if old == nil && !c.tryAdmit() {
+		sh.mu.Unlock()
+		return // over the shared session budget
+	}
 	id := c.nextID.Add(1)<<4 | uint32(sock)
 	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, recvNext: 1}
 	s.lastRx.Store(c.now().UnixNano())
@@ -308,6 +366,39 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 		return
 	}
 	s.lastRx.Store(c.now().UnixNano())
+	if c.inboundFull(sh, len(d)) {
+		return // shard full: drop whole, so nothing is acked or delivered
+	}
+
+	// The unreliable tail may carry extension frames only and must end in zero
+	// padding: core frames belong on the reliable lane, and a truncated or
+	// nonzero remainder is a malformed envelope, not something to strip.
+	p := protocol.DataHdr
+	for _, m := range data.Rel {
+		p += protocol.RelHdr + len(m.Body)
+	}
+	for q := 0; q < len(data.Unrel); {
+		f, n, err := protocol.DecodeFrame(data.Unrel[q:])
+		if err != nil || f.Opcode < protocol.ExtFirst {
+			c.closeSession(s, true)
+			return
+		}
+		q += n
+	}
+	for _, b := range d[p+len(data.Unrel):] {
+		if b != 0 {
+			c.closeSession(s, true)
+			return
+		}
+	}
+	// Validate whole frames before an out-of-order body is buffered or an
+	// in-order one is handed to the engine.
+	for _, m := range data.Rel {
+		if !validClientBody(m.Body) {
+			c.closeSession(s, true)
+			return
+		}
+	}
 
 	pending := c.pending[sock][:0]
 	drop := false
@@ -358,6 +449,19 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	if drop {
 		c.closeSession(s, true)
 	}
+}
+
+// validClientBody reports whether body is a run of whole client frames with
+// no trailing bytes.
+func validClientBody(body []byte) bool {
+	for p := 0; p < len(body); {
+		_, n, err := protocol.DecodeClientFrame(body[p:])
+		if err != nil {
+			return false
+		}
+		p += n
+	}
+	return true
 }
 
 // deliver decodes a message body and records its frames for the inbound arena.
@@ -453,20 +557,37 @@ func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, relFra
 		c.closeSession(s, true) // the client stopped acking
 		return
 	}
-	c.pack(workerID, s, tick, unreliable)
+	d, starts := c.pack(workerID, s, tick, unreliable)
 	s.mu.Unlock()
+
+	// The socket path runs without s.mu: a slow sendmmsg must not stall the
+	// receive side or the timeout sweep.
+	for i := range starts {
+		end := len(d)
+		if i+1 < len(starts) {
+			end = int(starts[i+1])
+		}
+		c.emit(workerID, s.sock, s.addr, d[starts[i]:end])
+	}
 }
 
 // pack writes one session's tick into datagrams. Every datagram of the tick
 // shares seg/nseg, with reliable messages first and the unreliable snapshot
-// last, exactly as docs/PROTOCOL.md describes.
-func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
+// last, exactly as docs/PROTOCOL.md describes. It runs under s.mu; the caller
+// emits the segments after unlocking.
+func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int32) {
 	d := c.scratch[w][:0]
 	starts := c.segStart[w][:0]
 	ack := s.recvNext
-	relNext := s.nextSeq
 	var nrel uint16
 	nrelAt := 0
+
+	// The snapshot is required: reserve room for it before reliable messages
+	// may take segments, so TICK_END can never be squeezed out.
+	relLimit := maxSegs - unrelSegments(unrel)
+	if relLimit < 0 {
+		relLimit = 0
+	}
 
 	// room is the free space in the datagram being built, not in the whole
 	// scratch buffer, which holds every datagram of the tick.
@@ -482,14 +603,15 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 		}
 		seg := len(starts)
 		starts = append(starts, int32(len(d)))
-		d, nrelAt = protocol.AppendDataHeader(d, s.id, ack, tick, relNext, uint8(seg), 0)
+		d, nrelAt = protocol.AppendDataHeader(d, s.id, ack, tick, s.nextSeq, uint8(seg), 0)
 		nrel = 0
 		return true
 	}
 
+	lastSent := uint32(0)
+	sentAny := false
 	for i := s.outHead; i < len(s.out); i++ {
-		// Leave at least one segment number free for the snapshot.
-		if len(starts) >= maxSegs-1 {
+		if len(starts) >= relLimit {
 			break
 		}
 		m := &s.out[i]
@@ -513,6 +635,8 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 		d = protocol.AppendRel(d, m.seq, body)
 		nrel++
 		m.sentTick = tick
+		lastSent = m.seq
+		sentAny = true
 	}
 
 unrel:
@@ -564,22 +688,72 @@ unrel:
 		}
 	}
 
+	// Advertise the next sequence after the last message actually sent; the
+	// rest are still queued and go out next tick.
+	relNext := s.nextSeq
+	if s.outHead < len(s.out) {
+		relNext = s.out[s.outHead].seq
+	}
+	if sentAny {
+		relNext = lastSent + 1
+	}
 	if len(starts) > 0 {
 		protocol.SetNRel(d, nrelAt, nrel)
 		nseg := uint8(len(starts))
 		for _, st := range starts {
+			binary.LittleEndian.PutUint32(d[st+13:], relNext)
 			d[st+protocol.NsegAt] = nseg
-		}
-		for i := range starts {
-			end := len(d)
-			if i+1 < len(starts) {
-				end = int(starts[i+1])
-			}
-			c.emit(w, s.sock, s.addr, d[starts[i]:end])
 		}
 	}
 	c.scratch[w] = d
 	c.segStart[w] = starts
+	return d, starts
+}
+
+// unrelSegments counts the datagrams unrel needs when packed alone, mirroring
+// the snapshot loop in pack.
+func unrelSegments(unrel []byte) int {
+	segs := 0
+	room := 0
+	open := func() {
+		segs++
+		room = protocol.DGramMax - protocol.DataHdr
+	}
+	for p := 0; p+2 <= len(unrel); {
+		n := int(binary.LittleEndian.Uint16(unrel[p:]))
+		if n == 0 || p+2+n > len(unrel) {
+			break
+		}
+		f := unrel[p : p+2+n]
+		p += 2 + n
+		if segs == 0 {
+			open()
+		}
+		if len(f) <= room {
+			room -= len(f)
+			continue
+		}
+		if f[2] == protocol.OpState && len(f) >= 9 && (len(f)-9)%protocol.StateRecordSize == 0 {
+			recs := f[9:]
+			for len(recs) >= protocol.StateRecordSize {
+				if room < 9+protocol.StateRecordSize {
+					open()
+				}
+				k := (room - 9) / protocol.StateRecordSize
+				if k > len(recs)/protocol.StateRecordSize {
+					k = len(recs) / protocol.StateRecordSize
+				}
+				room -= 9 + k*protocol.StateRecordSize
+				recs = recs[k*protocol.StateRecordSize:]
+			}
+			continue
+		}
+		open()
+		if len(f) <= room {
+			room -= len(f)
+		}
+	}
+	return segs
 }
 
 // tick sweeps killed and silent sessions and starts a new rate-limit window.
@@ -601,6 +775,7 @@ func (c *core) tick(now time.Time) {
 			if sh.peers[s.addr] == id {
 				delete(sh.peers, s.addr)
 			}
+			c.releaseAdmission()
 			if timedOut {
 				drop = append(drop, s)
 			}
@@ -630,6 +805,7 @@ func (c *core) DropSession(sessionID uint32) {
 		if sh.peers[s.addr] == sessionID {
 			delete(sh.peers, s.addr)
 		}
+		c.releaseAdmission()
 	}
 	sh.mu.Unlock()
 	c.sendBye(s)

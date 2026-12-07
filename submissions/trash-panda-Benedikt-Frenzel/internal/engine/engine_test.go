@@ -781,6 +781,44 @@ func TestHotspotBroadcastAt1200(t *testing.T) {
 	}
 }
 
+func TestJoinOnHotspotJumpTickSendsOnePosition(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	// Jump straight to the first boundary tick: hotPeriod is still 0, exactly
+	// the state a fresh engine is in when tick 1200 arrives.
+	h.e.tick = hotspotEvery
+	d := h.addClient()
+	fs := h.join(d)
+	wantX, wantY := h.m.HotspotAt(42, 1)
+
+	hotspots := func(frames []gotFrame) []gotFrame {
+		var out []gotFrame
+		for _, f := range frames {
+			if f.op == protocol.OpHotspot {
+				out = append(out, f)
+			}
+		}
+		return out
+	}
+	got := hotspots(framesFor(fs, d.session))
+	if len(got) != 1 {
+		t.Fatalf("new join on tick 1200 got %d HOTSPOT frames, want 1", len(got))
+	}
+	if tick := binary.LittleEndian.Uint32(got[0].payload[0:]); tick != hotspotEvery {
+		t.Fatalf("HOTSPOT tick = %d, want %d", tick, hotspotEvery)
+	}
+	x := math.Float32frombits(binary.LittleEndian.Uint32(got[0].payload[4:]))
+	y := math.Float32frombits(binary.LittleEndian.Uint32(got[0].payload[8:]))
+	if x != wantX || y != wantY {
+		t.Fatalf("HOTSPOT = (%v, %v), want the new position (%v, %v)", x, y, wantX, wantY)
+	}
+	// Already-joined players hear about the jump exactly once.
+	if n := len(hotspots(framesFor(fs, c.session))); n != 1 {
+		t.Fatalf("joined player got %d HOTSPOT frames on the jump tick, want 1", n)
+	}
+}
+
 func TestParallelFanout(t *testing.T) {
 	h := newHarnessWorkers(t, 4)
 	defer h.e.Close()
@@ -1139,9 +1177,9 @@ func TestCloseIdempotent(t *testing.T) {
 
 // ---------------------------------------------------------------- benchmark
 
-// BenchmarkEngineTick measures a steady-state tick: movement, USE-free
-// simulation, the counting-sort grid and the parallel AOI fan-out over an
-// InMemoryAdapter. It must report 0 B/op and 0 allocs/op.
+// BenchmarkEngineTick measures a steady-state tick with all 1,024 players
+// connected and acking: simulation, the counting-sort grid and the parallel AOI
+// fan-out over an InMemoryAdapter. It must report 0 B/op and 0 allocs/op.
 func BenchmarkEngineTick(b *testing.B) {
 	const players = 1024
 	workers := 4
@@ -1150,8 +1188,12 @@ func BenchmarkEngineTick(b *testing.B) {
 	e := New(Config{MaxPlayers: players, Workers: workers, HotspotSeed: 42}, m, a, nil)
 	defer e.Close()
 	now := time.Unix(1_000_000, 0)
+	// The fake clock must start before the sessions do, or the first tick
+	// times every one of them out.
+	a.Tick(now)
 
 	clients := make([]*testClient, players)
+	byID := make([]*testClient, players+1)
 	for i := range clients {
 		c := newTestClient(b, a, i%transport.MaxPorts, uint16(10000+i), uint64(i+1))
 		c.hello()
@@ -1161,22 +1203,50 @@ func BenchmarkEngineTick(b *testing.B) {
 	}
 	e.StepTick(now)
 	now = now.Add(50 * time.Millisecond)
+	for _, c := range clients {
+		byID[c.session>>4] = c
+	}
 
 	// Spread the crowd over a busy square, then drain the join traffic.
 	for i, s := range e.active {
 		e.x[s] = 4000 + float32(i%40)*40
 		e.y[s] = 4000 + float32(i/40)*40
 	}
+
 	var sent []transport.SentDatagram
-	sent = a.TakeSent(sent[:0])
-	for _, c := range clients {
-		c.ack = c.ackDatagram()
-		a.Inject(c.sock, c.addr, c.ack)
+	// ackTick acks every reliable sequence the server actually sent, reusing
+	// the datagram buffers so the measured loop stays allocation-free.
+	ackTick := func() {
+		sent = a.TakeSent(sent[:0])
+		for i := range sent {
+			dg := sent[i].Data
+			if len(dg) < protocol.DataHdr || dg[0] != protocol.KindData {
+				continue
+			}
+			c := byID[binary.LittleEndian.Uint32(dg[1:])>>4]
+			if c != nil {
+				if rn := binary.LittleEndian.Uint32(dg[13:]); rn > c.recvNext {
+					c.recvNext = rn
+				}
+			}
+		}
+		for _, c := range clients {
+			d, at := protocol.AppendDataHeader(c.ack[:0], c.session, c.recvNext, 0, c.nextSeq, 0, 1)
+			protocol.SetNRel(d, at, 0)
+			c.ack = d
+			c.inject(d)
+		}
 	}
 	for i := 0; i < 40; i++ {
 		e.StepTick(now)
 		now = now.Add(50 * time.Millisecond)
-		sent = a.TakeSent(sent[:0])
+		ackTick()
+	}
+	if got := len(e.active); got != players {
+		b.Fatalf("after warmup %d players are active, want %d", got, players)
+	}
+	if len(sent) < players {
+		b.Fatalf("after warmup %d snapshots were emitted, want at least %d", len(sent), players)
 	}
 
 	b.ReportAllocs()
@@ -1184,11 +1254,13 @@ func BenchmarkEngineTick(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		e.StepTick(now)
 		now = now.Add(50 * time.Millisecond)
-		sent = a.TakeSent(sent[:0])
-		// Keep a slice of the sessions alive and their reliable queues drained.
-		for k := i % 20; k < players; k += 20 {
-			a.Inject(clients[k].sock, clients[k].addr, clients[k].ack)
-		}
+		ackTick()
 	}
-	_ = sent
+	b.StopTimer()
+	if got := len(e.active); got != players {
+		b.Fatalf("at the end %d players are active, want %d", got, players)
+	}
+	if len(sent) < players {
+		b.Fatalf("at the end %d snapshots were emitted, want at least %d", len(sent), players)
+	}
 }

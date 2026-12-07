@@ -170,6 +170,53 @@ func TestLinuxStartOnceAndPorts(t *testing.T) {
 	}
 }
 
+// TestCloseStopsBusySocket keeps one socket saturated while Close runs: the
+// receive loop must notice the shutdown flag between batches and exit, not
+// spin until the sender stops.
+func TestCloseStopsBusySocket(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+
+	stop := make(chan struct{})
+	var flood sync.WaitGroup
+	flood.Add(1)
+	go func() {
+		defer flood.Done()
+		payload := make([]byte, 64)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = conn.Write(payload)
+			}
+		}
+	}()
+	time.Sleep(50 * time.Millisecond) // let the socket fill
+
+	done := make(chan struct{})
+	go func() {
+		_ = a.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		close(stop)
+		flood.Wait()
+		t.Fatal("Close did not return while the socket stayed busy")
+	}
+	close(stop)
+	flood.Wait()
+}
+
 // TestLinuxConcurrentSendAndTick exercises several workers sending at once,
 // the >=32-datagram batch auto-flush, and Tick on another goroutine, all under
 // the race detector.

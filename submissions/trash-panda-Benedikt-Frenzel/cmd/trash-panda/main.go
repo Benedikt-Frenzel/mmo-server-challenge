@@ -101,6 +101,7 @@ func run() error {
 	defer stop()
 
 	tx := transport.NewLinuxUDPAdapter(cfg.workers)
+	tx.SetMaxSessions(cfg.maxPlayers)
 	if err := tx.Start(cfg.port); err != nil {
 		return fmt.Errorf("start transport on port %d: %w", cfg.port, err)
 	}
