@@ -19,16 +19,20 @@ func Generate(seed uint64) *Map {
 		cells[i] = 1
 	}
 
-	// Parks in the north-west of every district: 30x30, hedge rim, dense core.
+	// Parks in the north-west of every district: 30x30, hedge rim, dense core
+	// crossed by paths every ten cells so every 10x10 window keeps Layer 0 ground.
 	for dy := 0; dy < 4; dy++ {
 		for dx := 0; dx < 4; dx++ {
 			ox := dx*100 + 8 + int(rng.Below(5))
 			oy := dy*100 + 8 + int(rng.Below(5))
 			for r := oy; r < oy+30; r++ {
 				for c := ox; c < ox+30; c++ {
-					if r == oy || r == oy+29 || c == ox || c == ox+29 {
+					switch {
+					case r == oy || r == oy+29 || c == ox || c == ox+29:
 						cells[r*Grid+c] = 3
-					} else {
+					case (r-oy)%10 == 5 || (c-ox)%10 == 5:
+						cells[r*Grid+c] = 3
+					default:
 						cells[r*Grid+c] = 2
 					}
 				}
@@ -36,18 +40,21 @@ func Generate(seed uint64) *Map {
 		}
 	}
 
-	// Two 8x8 rooftop buildings per district, each with one launch ramp.
+	// Sixteen 8x8 rooftop buildings per district (~10% of the map), each with
+	// one launch ramp. Two-cell streets between them keep Layer 0 open.
 	for dy := 0; dy < 4; dy++ {
 		for dx := 0; dx < 4; dx++ {
-			for _, baseY := range [2]int{8, 60} {
-				ox := dx*100 + 58 + int(rng.Below(7))
-				oy := dy*100 + baseY + int(rng.Below(7))
-				for r := oy; r < oy+8; r++ {
-					for c := ox; c < ox+8; c++ {
-						cells[r*Grid+c] = 8
+			for _, baseY := range [4]int{8, 20, 56, 68} {
+				for _, baseX := range [4]int{55, 65, 75, 85} {
+					ox := dx*100 + baseX
+					oy := dy*100 + baseY
+					for r := oy; r < oy+8; r++ {
+						for c := ox; c < ox+8; c++ {
+							cells[r*Grid+c] = 8
+						}
 					}
+					cells[oy*Grid+ox] = 9
 				}
-				cells[oy*Grid+ox] = 9
 			}
 		}
 	}
@@ -119,15 +126,11 @@ func Generate(seed uint64) *Map {
 	for i := range districts {
 		districts[i] = i
 	}
-	for i := range districts {
-		j := i + int(rng.Below(uint32(16-i)))
-		districts[i], districts[j] = districts[j], districts[i]
-	}
 	used := make(map[int]bool, len(m.Dumpsters))
 	for _, d := range m.Dumpsters {
 		used[cellOf(d.X, d.Y)] = true
 	}
-	for _, d := range districts[:10] {
+	for _, d := range pick(districts, 10) {
 		dx, dy := d%4, d/4
 		cell := -1
 		for tries := 0; tries < 1000; tries++ {

@@ -100,8 +100,8 @@ func TestHotspotAtParity(t *testing.T) {
 		{city, 42, 1, 0x40b9eddcc41f037d, 0x40b31ae1dd48f2c0},
 		{city, 42, 2, 0x40b3644033d6b1b6, 0x40bcd4aa90828ca1},
 		{city, 12345, 0, 0x409a86de39f44877, 0x40a24eb30be96cac},
-		{city, 12345, 1, 0x40ae65083e12d3dc, 0x40b126b28237b73b},
-		{city, 12345, 2, 0x40b471ae35590d62, 0x40bba1376e137e1a},
+		{city, 12345, 1, 0x40a7c1c349996b22, 0x40b3a1de71d07d36},
+		{city, 12345, 2, 0x408de286c6faf8a0, 0x40b32038660fadde},
 
 		// snap_hotspot fallback: 1000 draws all miss, the nearest hot cell wins.
 		{snap, 0, 0, 0x40b37b8000000000, 0x40b37b8000000000},
@@ -188,6 +188,39 @@ func TestGenerateValidates(t *testing.T) {
 		if share := float64(blocked) / float64(Grid*Grid); share > 0.12 {
 			t.Errorf("seed %d: %.2f%% blocked, want <= 12%%", seed, 100*share)
 		}
+		roof := 0
+		for c := 0; c < Grid; c++ {
+			for r := 0; r < Grid; r++ {
+				if mask := m.Mask(c, r); mask == 8 || mask == 9 {
+					roof++
+				}
+			}
+		}
+		if share := float64(roof) / float64(Grid*Grid); share < 0.10 || share > 0.12 {
+			t.Errorf("seed %d: %.2f%% rooftop, want 10-12%%", seed, 100*share)
+		}
+	}
+}
+
+func TestGenerateWindowsHaveLayer0(t *testing.T) {
+	for _, seed := range []uint64{0, 1, 42} {
+		m := Generate(seed)
+		for wy := 0; wy*windowSize < Grid; wy++ {
+			for wx := 0; wx*windowSize < Grid; wx++ {
+				open := false
+				for r := wy * windowSize; r < min((wy+1)*windowSize, Grid) && !open; r++ {
+					for c := wx * windowSize; c < min((wx+1)*windowSize, Grid); c++ {
+						if m.Mask(c, r)&1 != 0 {
+							open = true
+							break
+						}
+					}
+				}
+				if !open {
+					t.Errorf("seed %d: 10x10 window at (%d, %d) has no Layer 0 ground", seed, wx*windowSize, wy*windowSize)
+				}
+			}
+		}
 	}
 }
 
@@ -224,7 +257,8 @@ func TestGenerateLandmarks(t *testing.T) {
 		if h.Layer != 0 || !m.Allows(h.X, h.Y, 0) {
 			t.Errorf("hideout %+v is not on a Layer 0 cell", h)
 		}
-		districts[cellOf(h.X, h.Y)/100] = true
+		cell := cellOf(h.X, h.Y)
+		districts[(cell/Grid/100)*4+(cell%Grid)/100] = true
 	}
 	if len(districts) != 10 {
 		t.Errorf("hideouts span %d districts, want 10", len(districts))
@@ -295,6 +329,22 @@ func TestLoadFormatRoundTrip(t *testing.T) {
 	if _, err := parse(strings.TrimSuffix(crlf, "\r\n")); err != nil {
 		t.Fatalf("CRLF map rejected: %v", err)
 	}
+	// A `free`-only header defaults the hotspot to the free layers.
+	freeOnly := "free 3\n" + strings.Repeat(strings.Repeat("1", Grid)+"\n", Grid)
+	fm, err := parse(freeOnly)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fm.Free != 3 || fm.Hot != 3 {
+		t.Fatalf("free-only header: free %X hotspot %X, want 3 and 3", fm.Free, fm.Hot)
+	}
+	back2, err := parse(fm.Format())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back2.Free != 3 || back2.Hot != 3 {
+		t.Fatalf("free-only round trip: free %X hotspot %X, want 3 and 3", back2.Free, back2.Hot)
+	}
 }
 
 func TestLoadRejectsBadFiles(t *testing.T) {
@@ -352,6 +402,24 @@ func TestValidateRejects(t *testing.T) {
 		err := m.Validate()
 		if err == nil || !strings.Contains(err.Error(), "windows") {
 			t.Fatalf("got %v, want a window error", err)
+		}
+	})
+	t.Run("free layers disconnected", func(t *testing.T) {
+		m := Generate(1)
+		m.Set(47, 5, 2) // Layer 1 island reachable only through the sewer
+		m.Set(48, 5, 6)
+		m.Set(49, 5, 4)
+		err := m.Validate()
+		if err == nil || !strings.Contains(err.Error(), "free layers not connected") {
+			t.Fatalf("got %v, want a free-layer connectivity error", err)
+		}
+	})
+	t.Run("hotspot layer locked", func(t *testing.T) {
+		m := Generate(1)
+		m.Hot = 8
+		err := m.Validate()
+		if err == nil || !strings.Contains(err.Error(), "locked layers") {
+			t.Fatalf("got %v, want a locked hotspot error", err)
 		}
 	})
 }

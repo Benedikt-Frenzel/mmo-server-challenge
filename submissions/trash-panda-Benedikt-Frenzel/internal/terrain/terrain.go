@@ -112,22 +112,16 @@ func clampWorld(v float32) float32 {
 // Step is one tick of core movement on this map for a player on `layer`:
 // the exact f32 arithmetic of core::step_terrain.
 func (m *Map) Step(x, y, dx, dy float32, layer uint8) (nx, ny float32) {
-	tx := clampWorld(x + dx*stepSize)
-	ty := clampWorld(y + dy*stepSize)
+	tx := clampWorld(x + float32(dx*stepSize))
+	ty := clampWorld(y + float32(dy*stepSize))
 	if m.Allows(tx, ty, layer) {
 		return tx, ty
 	}
-	if dx != 0 {
-		sx := clampWorld(x + dx*stepSize)
-		if m.Allows(sx, y, layer) {
-			return sx, y
-		}
+	if dx != 0 && m.Allows(tx, y, layer) {
+		return tx, y
 	}
-	if dy != 0 {
-		sy := clampWorld(y + dy*stepSize)
-		if m.Allows(x, sy, layer) {
-			return x, sy
-		}
+	if dy != 0 && m.Allows(x, ty, layer) {
+		return x, ty
 	}
 	return x, y
 }
@@ -155,7 +149,7 @@ func parse(text string) (*Map, error) {
 	lines = lines[:last+1]
 
 	free := uint8(0xF)
-	hot := free
+	hot := uint8(0)
 	for len(lines) > 0 {
 		fields := strings.Fields(lines[0])
 		if len(fields) != 2 || (fields[0] != "free" && fields[0] != "hotspot") {
@@ -171,6 +165,9 @@ func parse(text string) (*Map, error) {
 			hot = uint8(v)
 		}
 		lines = lines[1:]
+	}
+	if hot == 0 {
+		hot = free
 	}
 	if len(lines) != Grid {
 		return nil, fmt.Errorf("expected %d lines, found %d", Grid, len(lines))
@@ -253,7 +250,7 @@ func (m *Map) Validate() error {
 			if !open {
 				badWindows++
 				if firstBad < 0 {
-					firstBad = wy*Grid + wx*windowSize
+					firstBad = wy*windowSize*Grid + wx*windowSize
 				}
 			}
 		}
