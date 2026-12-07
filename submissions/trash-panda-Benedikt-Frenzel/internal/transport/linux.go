@@ -17,7 +17,8 @@ import (
 const (
 	recvBatch    = 32
 	sendBatchCap = 32
-	sockBuf      = 8 << 20
+	sockBuf      = 32 << 20
+	pollMillis   = 25
 )
 
 // txBatch is one worker's preallocated sendmmsg queue for one socket.
@@ -93,6 +94,9 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 		// Best effort: the kernel caps these at rmem_max/wmem_max anyway.
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, sockBuf)
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, sockBuf)
+		// Don't-fragment: datagrams are small enough, and the kernel then skips
+		// hashed IP-id generation for every one.
+		_ = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DO)
 		port := 0
 		if basePort != 0 {
 			port = basePort + i
@@ -123,12 +127,14 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 func (a *LinuxUDPAdapter) Close() error {
 	a.once.Do(func() {
 		a.closed.Store(true)
+		// Let the receive loops notice the flag and exit before the fds are
+		// closed, so a recycled fd number can never be polled by mistake.
+		a.wg.Wait()
 		for _, fd := range a.fds {
 			if fd >= 0 {
 				unix.Close(fd)
 			}
 		}
-		a.wg.Wait()
 		for i := range a.fds {
 			a.fds[i] = -1
 		}
@@ -245,8 +251,11 @@ func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 
 	for !a.closed.Load() {
 		pfd[0].Revents = 0
-		if _, err := unix.Poll(pfd, 100); err != nil && err != unix.EINTR {
-			return
+		if _, err := unix.Poll(pfd, pollMillis); err != nil && err != unix.EINTR {
+			if a.closed.Load() {
+				return
+			}
+			continue
 		}
 		if pfd[0].Revents&unix.POLLIN == 0 {
 			continue
@@ -262,7 +271,12 @@ func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 				break
 			}
 			if err != nil {
-				return
+				// e.g. an ICMP unreachable reported on a later receive: keep
+				// the port alive instead of killing its goroutine.
+				if a.closed.Load() {
+					return
+				}
+				break
 			}
 			for i := 0; i < n; i++ {
 				a.onDatagram(sock, rawAddr(&names[i]), bufs[i][:msgs[i].Len])

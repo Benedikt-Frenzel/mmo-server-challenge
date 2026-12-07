@@ -4,6 +4,7 @@ package transport
 
 import (
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +29,37 @@ func waitEvent(t *testing.T, a Transport, kind EventKind) InboundEvent {
 	return InboundEvent{}
 }
 
+// handshakeLinux runs HELLO -> CHALLENGE -> CONNECT -> ACCEPT on a real socket.
+func handshakeLinux(t *testing.T, conn *net.UDPConn) uint32 {
+	t.Helper()
+	nonce := uint64(time.Now().UnixNano())
+	buf := make([]byte, 2048)
+
+	if _, err := conn.Write(protocol.AppendHello(nil, nonce)); err != nil {
+		t.Fatalf("write HELLO: %v", err)
+	}
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read CHALLENGE: %v", err)
+	}
+	gotNonce, cookie, err := protocol.DecodeChallenge(buf[:n])
+	if err != nil || gotNonce != nonce {
+		t.Fatalf("CHALLENGE nonce %#x, %v", gotNonce, err)
+	}
+	if _, err := conn.Write(protocol.AppendConnect(nil, nonce, cookie)); err != nil {
+		t.Fatalf("write CONNECT: %v", err)
+	}
+	n, err = conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read ACCEPT: %v", err)
+	}
+	_, sid, err := protocol.DecodeAccept(buf[:n])
+	if err != nil || sid == 0 {
+		t.Fatalf("ACCEPT session %d, %v", sid, err)
+	}
+	return sid
+}
+
 func TestLinuxUDPIntegration(t *testing.T) {
 	a := NewLinuxUDPAdapter(2)
 	if err := a.Start(0); err != nil {
@@ -44,7 +76,6 @@ func TestLinuxUDPIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// HELLO -> CHALLENGE
 	nonce := uint64(0x123456789)
 	if _, err := conn.Write(protocol.AppendHello(nil, nonce)); err != nil {
 		t.Fatal(err)
@@ -62,7 +93,6 @@ func TestLinuxUDPIntegration(t *testing.T) {
 		t.Fatalf("HELLO created %d sessions", n)
 	}
 
-	// CONNECT -> ACCEPT
 	if _, err := conn.Write(protocol.AppendConnect(nil, nonce, cookie)); err != nil {
 		t.Fatal(err)
 	}
@@ -137,5 +167,89 @@ func TestLinuxStartOnceAndPorts(t *testing.T) {
 	}
 	if err := a.Start(0); err == nil {
 		t.Fatal("second Start succeeded")
+	}
+}
+
+// TestLinuxConcurrentSendAndTick exercises several workers sending at once,
+// the >=32-datagram batch auto-flush, and Tick on another goroutine, all under
+// the race detector.
+func TestLinuxConcurrentSendAndTick(t *testing.T) {
+	a := NewLinuxUDPAdapter(4)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+
+	const n = 4
+	conns := make([]*net.UDPConn, n)
+	sids := make([]uint32, n)
+	for i := 0; i < n; i++ {
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(i)})
+		if err != nil {
+			t.Fatalf("DialUDP: %v", err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = conn
+		sids[i] = handshakeLinux(t, conn)
+	}
+
+	// 40 full-size reliable messages make one 40-segment snapshot, so each
+	// worker's batch crosses the 32-datagram auto-flush threshold.
+	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
+	rel := make([][]byte, 40)
+	for i := range rel {
+		rel[i] = big
+	}
+
+	stop := make(chan struct{})
+	var ticker sync.WaitGroup
+	ticker.Add(1)
+	go func() {
+		defer ticker.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				a.Tick(time.Now())
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	var senders sync.WaitGroup
+	for w := 0; w < n; w++ {
+		senders.Add(1)
+		go func(w int) {
+			defer senders.Done()
+			a.SendTickBatch(w, sids[w], 1, rel, nil)
+			a.FlushWorker(w)
+		}(w)
+	}
+	senders.Wait()
+	close(stop)
+	ticker.Wait()
+
+	buf := make([]byte, protocol.DGramMax)
+	for i := 0; i < n; i++ {
+		seen := make([]bool, len(rel))
+		for got := 0; got < len(rel); {
+			nr, err := conns[i].Read(buf)
+			if err != nil {
+				t.Fatalf("client %d read %d/%d datagrams: %v", i, got, len(rel), err)
+			}
+			data := decodeData(t, buf[:nr])
+			if int(data.NSeg) != len(rel) {
+				t.Fatalf("client %d nseg = %d, want %d", i, data.NSeg, len(rel))
+			}
+			if int(data.Seg) >= len(seen) || seen[data.Seg] {
+				t.Fatalf("client %d bad seg %d", i, data.Seg)
+			}
+			seen[data.Seg] = true
+			got++
+		}
 	}
 }

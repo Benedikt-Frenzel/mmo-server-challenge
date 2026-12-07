@@ -14,9 +14,10 @@ func newBenchCore() (*core, uint32, Addr) {
 	c := newCore(1, MaxPorts, time.Now, func(int, Addr, []byte) {}, func(int, int, Addr, []byte) {})
 	cookie := c.cookie(addr, 7, c.epoch())
 	c.onDatagram(0, addr, protocol.AppendConnect(nil, 7, cookie))
-	c.mu.RLock()
-	sid := c.peers[addr]
-	c.mu.RUnlock()
+	sh := &c.shards[0]
+	sh.mu.RLock()
+	sid := sh.peers[addr]
+	sh.mu.RUnlock()
 	c.DrainInbound(make([]InboundEvent, 0, 8))
 	return c, sid, addr
 }

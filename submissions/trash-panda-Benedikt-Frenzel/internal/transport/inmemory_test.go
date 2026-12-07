@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"reflect"
 	"testing"
 	"time"
@@ -326,4 +327,174 @@ func TestInMemoryDeterministic(t *testing.T) {
 	if !reflect.DeepEqual(sent1, sent2) {
 		t.Fatalf("datagrams differ between runs (%d vs %d)", len(sent1), len(sent2))
 	}
+}
+
+func TestMultiDatagramSnapshot(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	// 250 records need three datagrams (105 records fit in one).
+	var recs []byte
+	for i := 0; i < 250; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	state := protocol.AppendState(nil, 5, recs)
+	tickEnd := protocol.AppendTickEnd(nil, 5, 1, 0, 0, 0, 0)
+	a.SendTickBatch(0, c.session, 5, nil, append(state, tickEnd...))
+	sent := takeOwned(a)
+	if len(sent) < 3 {
+		t.Fatalf("snapshot took %d datagrams, want at least 3", len(sent))
+	}
+
+	var got []byte
+	var lastFrame uint8
+	seenTickEnd := 0
+	for i, dg := range sent {
+		data := decodeData(t, dg)
+		if data.Tick != 5 {
+			t.Fatalf("datagram %d tick = %d", i, data.Tick)
+		}
+		if int(data.NSeg) != len(sent) || int(data.Seg) != i {
+			t.Fatalf("datagram %d seg/nseg = %d/%d, want %d/%d", i, data.Seg, data.NSeg, i, len(sent))
+		}
+		for p := 0; p < len(data.Unrel); {
+			f, n, err := protocol.DecodeFrame(data.Unrel[p:])
+			if err != nil {
+				t.Fatalf("datagram %d frame: %v", i, err)
+			}
+			switch f.Opcode {
+			case protocol.OpState:
+				got = append(got, f.Payload[6:]...)
+			case protocol.OpTickEnd:
+				seenTickEnd++
+			}
+			lastFrame = f.Opcode
+			p += n
+		}
+	}
+	if !bytes.Equal(got, recs) {
+		t.Fatalf("reassembled %d record bytes, want %d", len(got), len(recs))
+	}
+	if seenTickEnd != 1 || lastFrame != protocol.OpTickEnd {
+		t.Fatalf("TICK_END seen %d times, last frame %#x", seenTickEnd, lastFrame)
+	}
+}
+
+func TestDropSession(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	a.DropSession(c.session)
+	if n := a.sessionCount(); n != 0 {
+		t.Fatalf("%d sessions left after DropSession", n)
+	}
+	sent := takeOwned(a)
+	if len(sent) != 1 {
+		t.Fatalf("DropSession sent %d datagrams, want one BYE", len(sent))
+	}
+	if _, err := protocol.DecodeBye(sent[0]); err != nil {
+		t.Fatalf("DropSession reply: %v", err)
+	}
+	if evs := a.DrainInbound(nil); len(evs) != 0 {
+		t.Fatalf("DropSession reported %d events to the engine that asked", len(evs))
+	}
+	// The dropped session is gone for good.
+	a.SendTickBatch(0, c.session, 1, [][]byte{protocol.AppendMove(nil, 1, 1, 0)}, nil)
+	if sent := takeOwned(a); len(sent) != 0 {
+		t.Fatalf("dropped session still sent %d datagrams", len(sent))
+	}
+}
+
+func TestReconnectNewNonce(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c1 := newTestClient(a, addrA, 1)
+	c1.hello(t)
+	c1.connect(t)
+	a.DrainInbound(nil)
+
+	c2 := newTestClient(a, addrA, 2)
+	c2.hello(t)
+	c2.connect(t)
+	if c2.session == c1.session {
+		t.Fatalf("reconnect reused session %d", c1.session)
+	}
+	if n := a.sessionCount(); n != 1 {
+		t.Fatalf("%d sessions after reconnect, want 1", n)
+	}
+	evs := a.DrainInbound(nil)
+	oldGone, newHere := false, false
+	for _, ev := range evs {
+		if ev.Kind == EventDisconnect && ev.Session == c1.session {
+			oldGone = true
+		}
+		if ev.Kind == EventConnect && ev.Session == c2.session {
+			newHere = true
+		}
+	}
+	if !oldGone || !newHere {
+		t.Fatalf("reconnect events = %+v (oldGone %v, newHere %v)", evs, oldGone, newHere)
+	}
+}
+
+func TestAckCompaction(t *testing.T) {
+	s := &session{nextSeq: 1}
+	for i := 0; i < 40; i++ {
+		s.queue([]byte{byte(i), 1, 2, 3})
+	}
+	s.ack(40) // drops seq 1..39, triggers the arena compaction
+	if s.outHead != 0 || len(s.out) != 1 {
+		t.Fatalf("after compaction outHead/len = %d/%d", s.outHead, len(s.out))
+	}
+	if s.out[0].off != 0 || len(s.arena) != 4 {
+		t.Fatalf("arena not compacted: off %d, len %d", s.out[0].off, len(s.arena))
+	}
+	if s.outBytes != 4 {
+		t.Fatalf("outBytes = %d, want 4", s.outBytes)
+	}
+	s.ack(41)
+	if len(s.out) != 0 || len(s.arena) != 0 || s.outBytes != 0 {
+		t.Fatalf("acked session still holds out %d arena %d bytes %d", len(s.out), len(s.arena), s.outBytes)
+	}
+}
+
+func TestInboundRateLimits(t *testing.T) {
+	t.Run("messages", func(t *testing.T) {
+		a := NewInMemoryAdapter(1)
+		c := newTestClient(a, addrA, 1)
+		c.hello(t)
+		c.connect(t)
+		a.DrainInbound(nil)
+
+		var body []byte
+		for i := 0; i < maxMsgsPerTick+1; i++ {
+			body = protocol.AppendEmote(body, 1)
+		}
+		c.sendData(t, 1, []uint32{1}, [][]byte{body}, nil)
+		if evs := a.DrainInbound(nil); !hasEvent(evs, EventDisconnect) {
+			t.Fatalf("%d frames did not disconnect", maxMsgsPerTick+1)
+		}
+	})
+	t.Run("bytes", func(t *testing.T) {
+		a := NewInMemoryAdapter(1)
+		c := newTestClient(a, addrA, 1)
+		c.hello(t)
+		c.connect(t)
+		a.DrainInbound(nil)
+
+		big := protocol.AppendFrame(nil, protocol.ExtChat, make([]byte, 1360))
+		dropped := false
+		for i := 0; i < 400 && !dropped; i++ {
+			c.sendData(t, 1, nil, nil, big)
+			dropped = hasEvent(a.DrainInbound(nil), EventDisconnect)
+		}
+		if !dropped {
+			t.Fatalf("more than %d bytes in a tick did not disconnect", maxBytesPerTick)
+		}
+	})
 }

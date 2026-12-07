@@ -17,6 +17,13 @@ const (
 	neverTick = math.MaxUint32
 	maxOOO    = 64
 	arenaCap  = 64 << 10
+
+	// Per-tick client limits from docs/PROTOCOL.md.
+	maxMsgsPerTick  = 256
+	maxBytesPerTick = 256 << 10
+
+	// seg and nseg are u8: 255 datagrams is the most a snapshot can name.
+	maxSegs = 255
 )
 
 // inbound is the receive arena: the receive goroutines copy frame payloads
@@ -46,12 +53,22 @@ func (in *inbound) push(kind EventKind, session uint32, opcode uint8, payload []
 
 func (in *inbound) drain(dst []InboundEvent) []InboundEvent {
 	in.mu.Lock()
-	dst = append(dst[:0], in.events...)
+	dst = append(dst, in.events...)
 	in.events = in.events[:0]
 	in.write ^= 1
 	in.arenas[in.write] = in.arenas[in.write][:0]
 	in.mu.Unlock()
 	return dst
+}
+
+// shard is one socket's slice of the session table. Session IDs carry the
+// socket index in their low 4 bits, so every lookup touches one shard and one
+// inbound arena.
+type shard struct {
+	mu       sync.RWMutex
+	sessions map[uint32]*session
+	peers    map[Addr]uint32
+	in       inbound
 }
 
 // relOut is one reliable message waiting for its ack. body is
@@ -80,21 +97,29 @@ type session struct {
 	outHead  int
 	outBytes int
 	arena    []byte
+	rxMsgs   uint32
+	rxBytes  uint32
+}
+
+// pendingFrame is a decoded client frame waiting to be copied into the
+// shard's inbound arena. Frames are collected under s.mu and pushed after it
+// is released, so the two locks never nest.
+type pendingFrame struct {
+	session uint32
+	opcode  uint8
+	payload []byte
 }
 
 // core is the transport-independent session layer: handshake, lanes,
 // reassembly, resend and timeout. Adapters supply the clock, the immediate
 // send path (handshake replies, BYE) and the batched tick send path.
 type core struct {
-	mu       sync.RWMutex
-	sessions map[uint32]*session
-	peers    map[Addr]uint32
-	nextID   atomic.Uint32
-	secret   [32]byte
-	now      func() time.Time
-	send     func(sock int, to Addr, d []byte)
-	emit     func(worker, sock int, to Addr, d []byte)
-	in       inbound
+	shards [MaxPorts]shard
+	nextID atomic.Uint32
+	secret [32]byte
+	now    func() time.Time
+	send   func(sock int, to Addr, d []byte)
+	emit   func(worker, sock int, to Addr, d []byte)
 
 	// Per fan-out worker packing scratch; a worker is one goroutine at a time.
 	scratch  [][]byte
@@ -102,18 +127,24 @@ type core struct {
 
 	// Per socket decode scratch; a socket has one receive goroutine.
 	relScratch [][]protocol.Rel
+	pending    [MaxPorts][]pendingFrame
 
 	dropBuf []*session
 }
 
 func newCore(workers, sockets int, now func() time.Time, send func(int, Addr, []byte), emit func(int, int, Addr, []byte)) *core {
 	c := &core{
-		sessions: make(map[uint32]*session),
-		peers:    make(map[Addr]uint32),
-		secret:   newSecret(),
-		now:      now,
-		send:     send,
-		emit:     emit,
+		secret: newSecret(),
+		now:    now,
+		send:   send,
+		emit:   emit,
+	}
+	for i := 0; i < sockets; i++ {
+		sh := &c.shards[i]
+		sh.sessions = make(map[uint32]*session)
+		sh.peers = make(map[Addr]uint32)
+		sh.in.arenas[0] = make([]byte, 0, arenaCap)
+		sh.in.arenas[1] = make([]byte, 0, arenaCap)
 	}
 	c.scratch = make([][]byte, workers)
 	c.segStart = make([][]int32, workers)
@@ -126,8 +157,6 @@ func newCore(workers, sockets int, now func() time.Time, send func(int, Addr, []
 		c.relScratch[i] = make([]protocol.Rel, 0, 32)
 	}
 	c.dropBuf = make([]*session, 0, 64)
-	c.in.arenas[0] = make([]byte, 0, arenaCap)
-	c.in.arenas[1] = make([]byte, 0, arenaCap)
 	return c
 }
 
@@ -139,6 +168,9 @@ func newSecret() [32]byte {
 	}
 	return s
 }
+
+// sessionSock is the socket index encoded in a session ID.
+func sessionSock(id uint32) int { return int(id & (MaxPorts - 1)) }
 
 func (c *core) epoch() uint64 { return uint64(c.now().Unix()) / 10 }
 
@@ -159,9 +191,13 @@ func (c *core) cookie(a Addr, nonce, epoch uint64) uint64 {
 }
 
 func (c *core) sessionCount() int {
-	c.mu.RLock()
-	n := len(c.sessions)
-	c.mu.RUnlock()
+	n := 0
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.RLock()
+		n += len(sh.sessions)
+		sh.mu.RUnlock()
+	}
 	return n
 }
 
@@ -177,11 +213,8 @@ func (c *core) onDatagram(sock int, from Addr, d []byte) {
 		if err != nil {
 			return
 		}
-		var out [17]byte
-		out[0] = protocol.KindChallenge
-		binary.LittleEndian.PutUint64(out[1:], nonce)
-		binary.LittleEndian.PutUint64(out[9:], c.cookie(from, nonce, c.epoch()))
-		c.send(sock, from, out[:])
+		var out [32]byte
+		c.send(sock, from, protocol.AppendChallenge(out[:0], nonce, c.cookie(from, nonce, c.epoch())))
 	case protocol.KindConnect:
 		c.onConnect(sock, from, d)
 	case protocol.KindData:
@@ -191,9 +224,10 @@ func (c *core) onDatagram(sock int, from Addr, d []byte) {
 		if err != nil {
 			return
 		}
-		c.mu.RLock()
-		s := c.sessions[id]
-		c.mu.RUnlock()
+		sh := &c.shards[sessionSock(id)]
+		sh.mu.RLock()
+		s := sh.sessions[id]
+		sh.mu.RUnlock()
 		if s == nil || s.addr != from {
 			return
 		}
@@ -211,45 +245,41 @@ func (c *core) onConnect(sock int, from Addr, d []byte) {
 		return
 	}
 
-	c.mu.Lock()
+	sh := &c.shards[sock]
+	sh.mu.Lock()
 	var old *session
-	if id, ok := c.peers[from]; ok {
-		if s := c.sessions[id]; s != nil && !s.kill.Load() && s.nonce == nonce {
-			c.mu.Unlock()
+	if id, ok := sh.peers[from]; ok {
+		if s := sh.sessions[id]; s != nil && !s.kill.Load() && s.nonce == nonce {
+			sh.mu.Unlock()
 			c.sendAccept(s) // our ACCEPT was lost: say it again
 			return
 		}
-		old = c.sessions[id]
-		delete(c.sessions, id)
-		delete(c.peers, from)
+		old = sh.sessions[id]
+		delete(sh.sessions, id)
+		delete(sh.peers, from)
 	}
-	id := c.nextID.Add(1)
+	id := c.nextID.Add(1)<<4 | uint32(sock)
 	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, recvNext: 1}
 	s.lastRx.Store(c.now().UnixNano())
-	c.sessions[id] = s
-	c.peers[from] = id
-	c.mu.Unlock()
+	sh.sessions[id] = s
+	sh.peers[from] = id
+	sh.mu.Unlock()
 
 	if old != nil {
 		c.closeSession(old, false) // a new connection from the same address
 	}
-	c.in.push(EventConnect, id, 0, nil)
+	sh.in.push(EventConnect, id, 0, nil)
 	c.sendAccept(s)
 }
 
 func (c *core) sendAccept(s *session) {
-	var out [13]byte
-	out[0] = protocol.KindAccept
-	binary.LittleEndian.PutUint64(out[1:], s.nonce)
-	binary.LittleEndian.PutUint32(out[9:], s.id)
-	c.send(s.sock, s.addr, out[:])
+	var out [16]byte
+	c.send(s.sock, s.addr, protocol.AppendAccept(out[:0], s.nonce, s.id))
 }
 
 func (c *core) sendBye(s *session) {
-	var out [5]byte
-	out[0] = protocol.KindBye
-	binary.LittleEndian.PutUint32(out[1:], s.id)
-	c.send(s.sock, s.addr, out[:])
+	var out [8]byte
+	c.send(s.sock, s.addr, protocol.AppendBye(out[:0], s.id))
 }
 
 // closeSession ends a session exactly once (the CAS decides who reports it)
@@ -261,7 +291,7 @@ func (c *core) closeSession(s *session, bye bool) {
 	if bye {
 		c.sendBye(s)
 	}
-	c.in.push(EventDisconnect, s.id, 0, nil)
+	c.shards[sessionSock(s.id)].in.push(EventDisconnect, s.id, 0, nil)
 }
 
 func (c *core) onData(sock int, from Addr, d []byte) {
@@ -269,25 +299,32 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	if err != nil {
 		return
 	}
-	c.mu.RLock()
-	s := c.sessions[data.Session]
-	c.mu.RUnlock()
+	sh := &c.shards[sock]
+	sh.mu.RLock()
+	s := sh.sessions[data.Session]
+	sh.mu.RUnlock()
 	if s == nil || s.addr != from || s.kill.Load() {
 		return
 	}
 	s.lastRx.Store(c.now().UnixNano())
 
+	pending := c.pending[sock][:0]
 	drop := false
 	s.mu.Lock()
+	s.rxBytes += uint32(len(d))
 	s.ack(data.Ack)
 	for _, m := range data.Rel {
 		switch {
 		case m.Seq < s.recvNext:
 			// a resend we already delivered
 		case m.Seq == s.recvNext:
-			drop = c.deliver(s, m.Body) || drop
+			if c.deliver(s, m.Body, &pending) {
+				drop = true
+			}
 			s.recvNext++
-			drop = c.drainOOO(s) || drop
+			if !drop && c.drainOOO(s, &pending) {
+				drop = true
+			}
 		default:
 			if s.ooo == nil {
 				s.ooo = make(map[uint32][]byte)
@@ -298,31 +335,43 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 				}
 			}
 		}
+		if drop {
+			break
+		}
+	}
+	if !drop && len(data.Unrel) > 0 {
+		drop = c.deliver(s, data.Unrel, &pending)
+	}
+	if s.rxMsgs > maxMsgsPerTick || s.rxBytes > maxBytesPerTick {
+		drop = true
 	}
 	s.mu.Unlock()
-	if !drop && len(data.Unrel) > 0 {
-		drop = c.deliver(s, data.Unrel)
+
+	for _, f := range pending {
+		sh.in.push(EventMessage, f.session, f.opcode, f.payload)
 	}
+	c.pending[sock] = pending[:0]
 	if drop {
 		c.closeSession(s, true)
 	}
 }
 
-// deliver decodes a reliable message body and pushes its frames to the
-// engine. It reports true when a frame is malformed and the client must go.
-func (c *core) deliver(s *session, body []byte) bool {
+// deliver decodes a message body and records its frames for the inbound arena.
+// It reports true when a frame is malformed and the client must go.
+func (c *core) deliver(s *session, body []byte, pending *[]pendingFrame) bool {
 	for p := 0; p < len(body); {
 		f, n, err := protocol.DecodeClientFrame(body[p:])
 		if err != nil {
 			return true
 		}
-		c.in.push(EventMessage, s.id, f.Opcode, f.Payload)
+		*pending = append(*pending, pendingFrame{session: s.id, opcode: f.Opcode, payload: f.Payload})
+		s.rxMsgs++
 		p += n
 	}
 	return false
 }
 
-func (c *core) drainOOO(s *session) bool {
+func (c *core) drainOOO(s *session, pending *[]pendingFrame) bool {
 	drop := false
 	for {
 		b, ok := s.ooo[s.recvNext]
@@ -333,8 +382,11 @@ func (c *core) drainOOO(s *session) bool {
 			return drop
 		}
 		delete(s.ooo, s.recvNext)
-		drop = c.deliver(s, b) || drop
+		drop = c.deliver(s, b, pending) || drop
 		s.recvNext++
+		if drop {
+			return drop
+		}
 	}
 }
 
@@ -371,36 +423,16 @@ func (s *session) queue(body []byte) {
 	s.outBytes += len(body)
 }
 
-// queueFrames splits a run of whole frames at REL_MAX boundaries and queues
-// each chunk. It mirrors protocol.SplitFrames but without its callback, which
-// would allocate on the hot path.
-func (s *session) queueFrames(buf []byte) {
-	start, p := 0, 0
-	for p+2 <= len(buf) {
-		n := 2 + int(binary.LittleEndian.Uint16(buf[p:]))
-		if p+n > len(buf) {
-			break
-		}
-		if p+n-start > protocol.RelMax && p > start {
-			s.queue(buf[start:p])
-			start = p
-		}
-		p += n
-	}
-	if p > start {
-		s.queue(buf[start:p])
-	}
-}
-
 // SendTickBatch queues a session's reliable frames, then packs this tick's
 // snapshot into datagrams and emits them through the worker's send batch.
 func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, relFrames [][]byte, unreliable []byte) {
 	if workerID < 0 || workerID >= len(c.scratch) {
 		return
 	}
-	c.mu.RLock()
-	s := c.sessions[sessionID]
-	c.mu.RUnlock()
+	sh := &c.shards[sessionSock(sessionID)]
+	sh.mu.RLock()
+	s := sh.sessions[sessionID]
+	sh.mu.RUnlock()
 	if s == nil {
 		return
 	}
@@ -410,7 +442,7 @@ func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, relFra
 		return
 	}
 	for _, f := range relFrames {
-		s.queueFrames(f)
+		protocol.SplitFrames(f, s.queue)
 	}
 	if s.outBytes > MaxBacklog {
 		s.mu.Unlock()
@@ -432,7 +464,15 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 	var nrel uint16
 	nrelAt := 0
 
-	open := func() {
+	// room is the free space in the datagram being built, not in the whole
+	// scratch buffer, which holds every datagram of the tick.
+	room := func() int {
+		return protocol.DGramMax - (len(d) - int(starts[len(starts)-1]))
+	}
+	open := func() bool {
+		if len(starts) >= maxSegs {
+			return false
+		}
 		if len(starts) > 0 {
 			protocol.SetNRel(d, nrelAt, nrel)
 		}
@@ -440,9 +480,14 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 		starts = append(starts, int32(len(d)))
 		d, nrelAt = protocol.AppendDataHeader(d, s.id, ack, tick, relNext, uint8(seg), 0)
 		nrel = 0
+		return true
 	}
 
 	for i := s.outHead; i < len(s.out); i++ {
+		// Leave at least one segment number free for the snapshot.
+		if len(starts) >= maxSegs-1 {
+			break
+		}
 		m := &s.out[i]
 		if m.sentTick != neverTick && tick-m.sentTick < ResendTicks {
 			continue
@@ -453,15 +498,20 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 			continue
 		}
 		if len(starts) == 0 {
-			open()
-		} else if nrel > 0 && len(d)+protocol.RelHdr+len(body) > protocol.DGramMax {
-			open()
+			if !open() {
+				break
+			}
+		} else if nrel > 0 && protocol.RelHdr+len(body) > room() {
+			if !open() {
+				break
+			}
 		}
 		d = protocol.AppendRel(d, m.seq, body)
 		nrel++
 		m.sentTick = tick
 	}
 
+unrel:
 	for p := 0; p+2 <= len(unrel); {
 		n := int(binary.LittleEndian.Uint16(unrel[p:]))
 		if n == 0 || p+2+n > len(unrel) {
@@ -470,9 +520,11 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 		f := unrel[p : p+2+n]
 		p += 2 + n
 		if len(starts) == 0 {
-			open()
+			if !open() {
+				break
+			}
 		}
-		if len(f) <= protocol.DGramMax-len(d) {
+		if len(f) <= room() {
 			d = append(d, f...)
 			continue
 		}
@@ -480,10 +532,12 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 			// Split a STATE frame by records so it fills every datagram.
 			recs := f[9:]
 			for len(recs) >= protocol.StateRecordSize {
-				if protocol.DGramMax-len(d) < 9+protocol.StateRecordSize {
-					open()
+				if room() < 9+protocol.StateRecordSize {
+					if !open() {
+						break unrel
+					}
 				}
-				k := (protocol.DGramMax - len(d) - 9) / protocol.StateRecordSize
+				k := (room() - 9) / protocol.StateRecordSize
 				if k > len(recs)/protocol.StateRecordSize {
 					k = len(recs) / protocol.StateRecordSize
 				}
@@ -497,9 +551,11 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 			continue
 		}
 		if len(d) > int(starts[len(starts)-1])+protocol.DataHdr {
-			open()
+			if !open() {
+				break
+			}
 		}
-		if len(f) <= protocol.DGramMax-len(d) {
+		if len(f) <= room() {
 			d = append(d, f...)
 		}
 	}
@@ -522,55 +578,64 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) {
 	c.segStart[w] = starts
 }
 
-// tick sweeps killed and silent sessions. Silent ones get a BYE.
+// tick sweeps killed and silent sessions and starts a new rate-limit window.
 func (c *core) tick(now time.Time) {
 	nowN := now.UnixNano()
 	drop := c.dropBuf[:0]
-	c.mu.RLock()
-	for _, s := range c.sessions {
-		if s.kill.Load() || nowN-s.lastRx.Load() > int64(IdleTimeout) {
-			drop = append(drop, s)
-		}
-	}
-	c.mu.RUnlock()
-
-	for _, s := range drop {
-		c.mu.Lock()
-		if c.sessions[s.id] == s {
-			delete(c.sessions, s.id)
-			if c.peers[s.addr] == s.id {
-				delete(c.peers, s.addr)
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.Lock()
+		for id, s := range sh.sessions {
+			s.rxMsgs = 0
+			s.rxBytes = 0
+			killed := s.kill.Load()
+			timedOut := nowN-s.lastRx.Load() > int64(IdleTimeout)
+			if !killed && !timedOut {
+				continue
+			}
+			delete(sh.sessions, id)
+			if sh.peers[s.addr] == id {
+				delete(sh.peers, s.addr)
+			}
+			if timedOut {
+				drop = append(drop, s)
 			}
 		}
-		c.mu.Unlock()
-		if nowN-s.lastRx.Load() > int64(IdleTimeout) {
-			c.closeSession(s, true)
-		}
+		sh.mu.Unlock()
 	}
+	for _, s := range drop {
+		c.closeSession(s, true)
+	}
+	clear(drop)
 	c.dropBuf = drop[:0]
 }
 
 // DropSession removes a session the engine asked to drop and says BYE.
 func (c *core) DropSession(sessionID uint32) {
-	c.mu.RLock()
-	s := c.sessions[sessionID]
-	c.mu.RUnlock()
+	sh := &c.shards[sessionSock(sessionID)]
+	sh.mu.RLock()
+	s := sh.sessions[sessionID]
+	sh.mu.RUnlock()
 	if s == nil {
 		return
 	}
 	s.kill.Store(true)
-	c.mu.Lock()
-	if c.sessions[sessionID] == s {
-		delete(c.sessions, sessionID)
-		if c.peers[s.addr] == sessionID {
-			delete(c.peers, s.addr)
+	sh.mu.Lock()
+	if sh.sessions[sessionID] == s {
+		delete(sh.sessions, sessionID)
+		if sh.peers[s.addr] == sessionID {
+			delete(sh.peers, s.addr)
 		}
 	}
-	c.mu.Unlock()
+	sh.mu.Unlock()
 	c.sendBye(s)
 }
 
-// DrainInbound moves events to dst. The events are valid until the next call.
+// DrainInbound moves events to dst, shard by shard. The events are valid until
+// the next call.
 func (c *core) DrainInbound(dst []InboundEvent) []InboundEvent {
-	return c.in.drain(dst)
+	for i := range c.shards {
+		dst = c.shards[i].in.drain(dst)
+	}
+	return dst
 }
