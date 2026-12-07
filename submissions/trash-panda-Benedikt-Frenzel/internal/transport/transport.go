@@ -66,10 +66,11 @@ type Transport interface {
 	// DrainInbound moves the events received since the last call into dst,
 	// reusing its capacity. It is called once per tick.
 	DrainInbound(dst []InboundEvent) []InboundEvent
-	// SendTickBatch queues one session's reliable messages and this tick's
-	// unreliable snapshot for delivery. workerID selects the caller's
-	// preallocated send batch.
-	SendTickBatch(workerID int, sessionID uint32, tick uint32, relFrames [][]byte, unreliable []byte)
+	// SendTickBatch queues one session's reliable frames and this tick's
+	// unreliable snapshot for delivery. rel is a run of whole frames; the
+	// transport splits it into reliable messages itself. workerID selects the
+	// caller's preallocated send batch.
+	SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte)
 	// FlushWorker hands the worker's queued datagrams to the kernel.
 	FlushWorker(workerID int)
 	// DropSession disconnects a session the engine no longer wants.

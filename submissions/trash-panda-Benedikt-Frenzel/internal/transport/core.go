@@ -90,6 +90,15 @@ type relOut struct {
 	n        int32
 }
 
+// oooMsg is one out-of-order reliable body buffered until the gap in front of
+// it fills. The body lives in session.oooArena, so a loss gap reuses the same
+// storage instead of allocating a map and a slice per message.
+type oooMsg struct {
+	seq uint32
+	off int32
+	n   int32
+}
+
 type session struct {
 	id    uint32
 	addr  Addr
@@ -101,7 +110,10 @@ type session struct {
 
 	mu       sync.Mutex
 	recvNext uint32
-	ooo      map[uint32][]byte
+	// ooo buffers reliable bodies that arrived ahead of a gap; oooArena holds
+	// their bytes. Both are bounded and reused for the session's lifetime.
+	ooo      []oooMsg
+	oooArena []byte
 	nextSeq  uint32
 	sentNext uint32 // next reliable seq advertised to the client; never drops
 	out      []relOut
@@ -174,7 +186,9 @@ func newCore(workers, sockets int, now func() time.Time, send func(int, Addr, []
 	}
 	c.relScratch = make([][]protocol.Rel, sockets)
 	for i := range c.relScratch {
-		c.relScratch[i] = make([]protocol.Rel, 0, 32)
+		// The most reliable messages one admitted datagram can carry; sizing
+		// for the wire limit means DecodeData never grows this scratch.
+		c.relScratch[i] = make([]protocol.Rel, 0, protocol.DGramMax/protocol.RelHdr)
 	}
 	c.dropBuf = make([]*session, 0, 64)
 	return c
@@ -402,7 +416,7 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	}
 
 	pending := c.pending[sock][:0]
-	drop := false
+	drop, oooTook := false, false
 	s.mu.Lock()
 	s.rxBytes.Add(uint32(len(d)))
 	s.ack(data.Ack)
@@ -415,18 +429,14 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 				drop = true
 			}
 			s.recvNext++
-			if !drop && c.drainOOO(s, &pending) {
-				drop = true
-			}
-		default:
-			if s.ooo == nil {
-				s.ooo = make(map[uint32][]byte)
-			}
-			if len(s.ooo) < maxOOO {
-				if _, ok := s.ooo[m.Seq]; !ok {
-					s.ooo[m.Seq] = append([]byte(nil), m.Body...)
+			if !drop {
+				var took bool
+				if drop, took = c.drainOOO(s, &pending); took {
+					oooTook = true
 				}
 			}
+		default:
+			s.bufferOOO(m.Seq, m.Body)
 		}
 		if drop {
 			break
@@ -449,6 +459,15 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	c.pending[sock] = pending[:0]
 	if drop {
 		c.closeSession(s, true)
+		return
+	}
+	// pending has been copied out, so nothing references oooArena any more:
+	// reclaim the bytes of drained bodies now (appending to the arena earlier
+	// could not overwrite them, but never compacting would wedge it).
+	if oooTook {
+		s.mu.Lock()
+		s.compactOOO()
+		s.mu.Unlock()
 	}
 }
 
@@ -480,21 +499,72 @@ func (c *core) deliver(s *session, body []byte, pending *[]pendingFrame) bool {
 	return false
 }
 
-func (c *core) drainOOO(s *session, pending *[]pendingFrame) bool {
-	drop := false
-	for {
-		b, ok := s.ooo[s.recvNext]
-		if !ok {
-			if len(s.ooo) == 0 {
-				s.ooo = nil
-			}
-			return drop
+// bufferOOO stores a body that arrived ahead of a gap. It is a no-op when the
+// seq is already buffered or the fixed bounds are reached, so a hostile or
+// badly reordered client can never grow the buffer.
+func (s *session) bufferOOO(seq uint32, body []byte) {
+	if len(s.ooo) >= maxOOO || len(s.oooArena)+len(body) > maxOOO*protocol.RelMax {
+		return
+	}
+	for i := range s.ooo {
+		if s.ooo[i].seq == seq {
+			return
 		}
-		delete(s.ooo, s.recvNext)
+	}
+	s.ooo = append(s.ooo, oooMsg{seq: seq, off: int32(len(s.oooArena)), n: int32(len(body))})
+	s.oooArena = append(s.oooArena, body...)
+}
+
+// takeOOO removes the buffered body for seq, shifting the rest left so the
+// entries stay in arena-offset order for compactOOO. The returned body still
+// points into oooArena; the caller must not compact until it is done with it.
+func (s *session) takeOOO(seq uint32) ([]byte, bool) {
+	for i := range s.ooo {
+		if s.ooo[i].seq != seq {
+			continue
+		}
+		m := s.ooo[i]
+		copy(s.ooo[i:], s.ooo[i+1:])
+		s.ooo = s.ooo[:len(s.ooo)-1]
+		return s.oooArena[m.off : m.off+m.n], true
+	}
+	return nil, false
+}
+
+// compactOOO moves the remaining bodies down to offset 0 and trims the arena.
+// Entries are in offset order, so one forward pass is enough. It must only run
+// once no pending payload points into the arena any more.
+func (s *session) compactOOO() {
+	if len(s.ooo) == 0 {
+		s.oooArena = s.oooArena[:0]
+		return
+	}
+	live := int32(0)
+	for i := range s.ooo {
+		m := &s.ooo[i]
+		if m.off != live {
+			copy(s.oooArena[live:], s.oooArena[m.off:m.off+m.n])
+			m.off = live
+		}
+		live += m.n
+	}
+	s.oooArena = s.oooArena[:live]
+}
+
+// drainOOO delivers every contiguous body after the gap just filled. It
+// reports whether the client must be dropped and whether anything was taken
+// from the arena.
+func (c *core) drainOOO(s *session, pending *[]pendingFrame) (drop, took bool) {
+	for {
+		b, ok := s.takeOOO(s.recvNext)
+		if !ok {
+			return drop, took
+		}
+		took = true
 		drop = c.deliver(s, b, pending) || drop
 		s.recvNext++
 		if drop {
-			return drop
+			return drop, took
 		}
 	}
 }
@@ -534,7 +604,7 @@ func (s *session) queue(body []byte) {
 
 // SendTickBatch queues a session's reliable frames, then packs this tick's
 // snapshot into datagrams and emits them through the worker's send batch.
-func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, relFrames [][]byte, unreliable []byte) {
+func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte) {
 	if workerID < 0 || workerID >= len(c.scratch) {
 		return
 	}
@@ -550,9 +620,7 @@ func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, relFra
 		s.mu.Unlock()
 		return
 	}
-	for _, f := range relFrames {
-		protocol.SplitFrames(f, s.queue)
-	}
+	protocol.SplitFrames(rel, s.queue)
 	if s.outBytes > MaxBacklog {
 		s.mu.Unlock()
 		c.closeSession(s, true) // the client stopped acking

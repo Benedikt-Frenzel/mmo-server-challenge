@@ -1,0 +1,152 @@
+# Load, Profile & Tuning Report (M3, Issue #9)
+
+Everything here was measured on this machine: an Intel Core Ultra 9 185H
+(16 cores / 22 threads), 30 GB RAM, Go 1.27.4, with `tide-bot` built from
+`crates/bot` (kept at `./target/release/tide-bot`, not committed).
+The box is a shared desktop laptop running Orca, Firefox and other apps, so
+absolute jitter numbers move a lot between runs; the profiles and the Go
+benchmarks are the stable evidence, the load runs show the trend.
+
+## Reproduce
+
+```sh
+cd submissions/trash-panda-Benedikt-Frenzel
+go vet ./... && go test -race -count=1 ./...
+go test -bench=BenchmarkEngineTick -benchmem ./internal/engine/...
+go test -bench=. -benchmem ./internal/transport/...
+go build -o /tmp/trash-panda ./cmd/trash-panda
+
+# in one terminal (add --pprof 127.0.0.1:6060 for CPU/heap profiles)
+/tmp/trash-panda --port 7000 --seed 42 --terrain terrain.txt
+# in another
+./../../target/release/tide-bot --port 7000 --seed 42 --transport udp \
+  --terrain terrain.txt --mode check
+./../../target/release/tide-bot ... --mode ramp --start 2000 --step 2000 --step-secs 30 --window 20 --max 16000
+./../../target/release/tide-bot ... --mode hold --count 12000 --secs 60
+```
+
+## Baseline (before this issue)
+
+- `go vet ./...`, `go test -race -count=1 ./...`: all packages pass.
+- `BenchmarkEngineTick` (1,024 players): **874,048 / 926,456 / 1,030,883 ns/op**,
+  `0 B/op, 0 allocs/op`.
+- `BenchmarkInboundSteady`: 418–436 ns/op; `BenchmarkSendTickBatchSteady`:
+  159–171 ns/op; both `0 B/op, 0 allocs/op`.
+- `tide-bot --mode check`: **CONFORMANT**.
+- `tide-bot --mode ramp` (2,000 step, 30 s steps): 2k–10k PASS, **12,000 FAIL**
+  (`tick p95 61 ms`, p50 56 ms), 10,500 FAIL. Peak passing step: **10,000**,
+  31,099 bytes/player/s.
+- CPU profile at 12,000 players: 60% of samples in `Syscall6`, ~50% cumulative
+  in `flushBatch`/`sendmmsg`, 65% cumulative in `fanPlayer` (which includes the
+  send call). The server only used ~1.4 cores, so the wall was syscall/serial
+  work, not raw CPU saturation.
+- Heap profile at 12,000 players: 88 MB in use, dominated by the preallocated
+  engine (per-worker stamp arrays, SoA) and the transport send batches;
+  steady-state ticks still allocate 0.
+
+## What changed
+
+Audit carry-overs from the M1 audit:
+
+- **#12 Snapshot seam:** `Transport.SendTickBatch` now takes one reliable
+  `[]byte` run instead of `[][]byte`; the transport splits it into messages.
+  The engine's per-slot unreliable snapshot buffer and the `[1][]byte` argument
+  wrapper are gone: each fan-out worker owns one reusable `unrel` scratch.
+  This removes `unrel`+`relArg` slice headers (~3 MiB at 65,536 slots).
+- **#10 Loss/alloc bounds:** out-of-order reliable bodies are kept in a fixed
+  `ooo []oooMsg` + `oooArena` on the session (bounded by `maxOOO` entries and
+  `maxOOO*REL_MAX` bytes) instead of a fresh Go map and a fresh copy per gap.
+  `relScratch` is sized once for `DGRAM_MAX/REL_HDR` messages, the most one
+  admitted datagram can carry, so `DecodeData` never grows it.
+- **#9 Send diagnostics:** every `(worker, port)` send batch counts datagrams
+  the kernel refused and `sendmmsg` errors in atomic counters, exposed by
+  `LinuxUDPAdapter.SendStats()` and logged at shutdown when non-zero. No allocs.
+- **#13 Incremental hotspot:** `terrain.HotspotPath` keeps the running f64
+  position and splitmix64 state; the engine advances one period per jump
+  instead of replaying periods `0..N-1`. `Map.HotspotAt` delegates to it, so
+  parity with the reference is by construction.
+- **Fan-out leave pass:** when the AOI scan sees every previously visible
+  player again (the normal dense-crowd case), the second walk over last
+  tick's set is skipped.
+- **Send/receive batching:** `sendBatchCap` 32 → 64 and `recvBatch` 32 → 64.
+  A loopback `sendmmsg` microbenchmark measured ~515k datagrams/s at 32
+  entries vs ~568k at 64; bigger batches amortize the syscall entry.
+
+## Tuned results
+
+- `go vet ./...`, `go test -race -count=1 ./...`: all packages pass.
+- `BenchmarkEngineTick`: **778–847 µs/op** (median ~817 µs), `0 B/op,
+  0 allocs/op`; transport benchmarks unchanged at `0 B/op, 0 allocs/op`.
+- `tide-bot --mode check`: **CONFORMANT**, every core check PASS
+  (jitter p95 2 ms / p99 3 ms, visibility 100%, 0 violations).
+- `tide-bot --mode ramp` (same parameters as baseline): 2k–12k PASS,
+  **12,000 PASS with p95 11 ms** (baseline failed at 12k with p95 61 ms),
+  14,000 FAIL in that run (the shared box stalled: p50 532 ms). Peak passing
+  step: **12,000**, 37,439 bytes/player/s.
+- `tide-bot --mode hold --count 14000 --secs 45` (fast warmup, server tick
+  timing instrumented): **PASS**, p50 jitter 10 ms, p95 19 ms, p99 24 ms,
+  bytes/player/s 17,776; the server's own `StepTick` durations were 2 ms at
+  2k players rising to ~30 ms at 14k.
+- `tide-bot --mode hold --count 12000 --secs 60` with the official-style slow
+  ramp warmup: **FAIL** (tick p95 1,268 ms, 4.2% missed, 70.8 KB/player/s).
+  This is the real density wall: after 12 minutes the crowd is fully packed
+  around the hotspot and each player's view is much larger.
+
+## pprof findings
+
+- CPU (12k and 14k players): syscall time is ~60% of samples, almost all
+  `sendmmsg` from `flushBatch`. `fanPlayer` is ~65% cumulative including the
+  send, with the AOI scan/record copy itself ~25%. Receive decoding is ~15%.
+  The bottleneck is outbound datagram volume, not the simulation math.
+- Heap: steady state allocates 0; the only heap growth is per-session arenas
+  and per-slot reliable/snapshot buffers growing once to their working size.
+- Escape analysis (`go build -gcflags=-m`): no escapes in the hot paths
+  (`fanPlayer`, `SendTickBatch`, `pack`, `bufferOOO`, `takeOOO`,
+  `NewHotspotPath`); `HotspotAt` stays stack-allocated (its zero-alloc test
+  still passes).
+- GC: with `GODEBUG=gctrace=1` a full run did 11 collections, all at startup
+  except two (~0.4 ms and ~5.5 ms pauses) with an 80–111 MB heap. GC is not a
+  factor at this scale.
+
+## UDP_SEGMENT (GSO) evaluation
+
+A loopback microbenchmark sending 1,400-byte datagrams with `sendmmsg`:
+
+| shape | datagrams/s |
+|---|---|
+| no GSO, 32 × 1,400 B | 515k |
+| GSO, 4 segments/message | 964k |
+| GSO, 8 segments/message | 1.52M |
+
+GSO roughly doubles to triples datagram throughput per sender thread, but it
+only pays off when one client's tick spans several datagrams. In the passing
+range that is ~1.1–1.5 datagrams per client-tick, so most clients get no
+benefit; the dense hotspot crowd (2.5+) is where it would help. It also needs
+every segment but the last padded to a fixed size (extra bytes) and a cmsg per
+message. Not adopted now; it is the first follow-up if the official box needs
+more send headroom.
+
+## Recommended settings
+
+- `GOGC`: keep the default 100. GC ran twice in steady state with ≤6 ms
+  pauses. `GOMEMLIMIT=12GiB` is a safe belt-and-braces bound on a 16 GiB box.
+- Socket buffers: the server asks for 32 MiB; this box caps at 7 MiB
+  (`wmem_max`), the official one at 16 MiB. Keep `ops/tune-linux.sh`'s
+  `net.core.rmem_max/wmem_max = 16777216`, `net.ipv4.udp_mem`, and RPS/RFS.
+- Nothing in the profile justifies CPU pinning or a custom allocator yet; the
+  send syscall is the limit.
+
+## Crowd density (Audit #5)
+
+- Outbound traffic per player grows with packing: ~4 KB/s in a loose 8k hold,
+  37–39 KB/s at 12k in a ramp, 70.8 KB/s at 12k after a full slow ramp
+  (budget is 100 KB/s). A player's view grows roughly with local density, and
+  13-byte STATE records for every visible player are the cost.
+- The server tick grows with the same density: 2 ms at 2k, ~30 ms at 14k in a
+  45 s hold, ~871 ms p50 at 12k packed. Headroom exists for the official
+  15k target only if the send path gets cheaper (GSO) or the box is quiet.
+- Hotspot chasing: chasers inside the 200-unit radius varied 0–48%, and
+  within 1.5 radii 54–100% in `check`; the official-style hold measured
+  4,397/4,711 (93%) within 1.5 radii. Map rule 6 (≥50%) passes, but the
+  early-period 54% is a thin margin: wider avenues from the outer districts
+  would make it safer.

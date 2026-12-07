@@ -127,6 +127,26 @@ func TestHotspotAtParity(t *testing.T) {
 	}
 }
 
+// TestHotspotPathIncremental checks the running path the engine uses gives
+// exactly the replay's positions for every period.
+func TestHotspotPathIncremental(t *testing.T) {
+	m, err := Load(filepath.Join("..", "..", "terrain.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seed := range []uint64{0, 42, 12345} {
+		p := m.NewHotspotPath(seed)
+		for k := uint32(0); k < 8; k++ {
+			gotX, gotY := p.At()
+			wantX, wantY := m.HotspotAt(seed, k)
+			if gotX != wantX || gotY != wantY {
+				t.Fatalf("seed %d period %d: incremental (%v, %v) != replay (%v, %v)", seed, k, gotX, gotY, wantX, wantY)
+			}
+			p.Advance()
+		}
+	}
+}
+
 func TestStepParity(t *testing.T) {
 	type stepCase struct {
 		cells    map[int]uint8

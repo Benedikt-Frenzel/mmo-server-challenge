@@ -123,7 +123,7 @@ func TestLinuxUDPIntegration(t *testing.T) {
 	welcome := protocol.AppendWelcome(nil, 1, 1, 0, 0, "bob")
 	state := protocol.AppendState(nil, 1, protocol.AppendStateRecord(nil, 1, 1, 2, 0))
 	tickEnd := protocol.AppendTickEnd(nil, 1, 1, 0, 0, 0, 0)
-	a.SendTickBatch(0, sid, 1, [][]byte{welcome}, append(state, tickEnd...))
+	a.SendTickBatch(0, sid, 1, welcome, append(state, tickEnd...))
 	a.FlushWorker(0)
 	n, err = conn.Read(buf)
 	if err != nil {
@@ -139,6 +139,9 @@ func TestLinuxUDPIntegration(t *testing.T) {
 	if string(data.Unrel) != string(append(state, tickEnd...)) {
 		t.Fatalf("DATA unrel = %x", data.Unrel)
 	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats after a normal send = (%d, %d), want (0, 0)", dropped, errs)
+	}
 
 	// Ack it, then say goodbye.
 	ack, _ := protocol.AppendDataHeader(nil, sid, 2, 0, 2, 0, 1)
@@ -149,6 +152,18 @@ func TestLinuxUDPIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitEvent(t, a, EventDisconnect)
+}
+
+// TestLinuxSendStatsDropped flushes a queued batch while the adapter has no
+// socket: the kernel can take none of it, so the counters must say so.
+func TestLinuxSendStatsDropped(t *testing.T) {
+	a := NewLinuxUDPAdapter(1) // not started: every fd is -1
+	a.emit(0, 0, addrA, protocol.AppendTickEnd(nil, 1, 0, 0, 0, 0, 0))
+	a.FlushWorker(0)
+	dropped, errs := a.SendStats()
+	if dropped != 1 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (1, 0)", dropped, errs)
+	}
 }
 
 func TestLinuxStartOnceAndPorts(t *testing.T) {
@@ -293,12 +308,13 @@ func TestLinuxConcurrentSendAndTick(t *testing.T) {
 		sids[i] = handshakeLinux(t, conn)
 	}
 
-	// 40 full-size reliable messages make one 40-segment snapshot, so each
-	// worker's batch crosses the 32-datagram auto-flush threshold.
+	// Full-size reliable messages make one snapshot with one datagram each,
+	// so each worker's batch crosses the sendBatchCap auto-flush threshold.
+	const relMsgs = sendBatchCap + 8
 	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
-	rel := make([][]byte, 40)
-	for i := range rel {
-		rel[i] = big
+	rel := make([]byte, 0, relMsgs*len(big))
+	for i := 0; i < relMsgs; i++ {
+		rel = append(rel, big...)
 	}
 
 	stop := make(chan struct{})
@@ -346,15 +362,15 @@ func TestLinuxConcurrentSendAndTick(t *testing.T) {
 
 	buf := make([]byte, protocol.DGramMax)
 	for i := 0; i < n; i++ {
-		seen := make([]bool, len(rel))
-		for got := 0; got < len(rel); {
+		seen := make([]bool, relMsgs)
+		for got := 0; got < relMsgs; {
 			nr, err := conns[i].Read(buf)
 			if err != nil {
-				t.Fatalf("client %d read %d/%d datagrams: %v", i, got, len(rel), err)
+				t.Fatalf("client %d read %d/%d datagrams: %v", i, got, relMsgs, err)
 			}
 			data := decodeData(t, buf[:nr])
-			if int(data.NSeg) != len(rel) {
-				t.Fatalf("client %d nseg = %d, want %d", i, data.NSeg, len(rel))
+			if int(data.NSeg) != relMsgs {
+				t.Fatalf("client %d nseg = %d, want %d", i, data.NSeg, relMsgs)
 			}
 			if int(data.Seg) >= len(seen) || seen[data.Seg] {
 				t.Fatalf("client %d bad seg %d", i, data.Seg)
