@@ -1,6 +1,9 @@
 package protocol
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"math"
+)
 
 // UDP datagram kinds (docs/PROTOCOL.md -> UDP transport).
 const (
@@ -29,16 +32,13 @@ const (
 	RelHdr = 6
 )
 
-// AppendHello appends a HELLO datagram, zero-padded to HelloMin bytes from the
-// start of dst.
+// AppendHello appends a HELLO datagram: kind, nonce, then zero padding to
+// HelloMin bytes.
 func AppendHello(dst []byte, nonce uint64) []byte {
-	start := len(dst)
 	dst = append(dst, KindHello)
 	dst = appendU64(dst, nonce)
-	for len(dst)-start < HelloMin {
-		dst = append(dst, 0)
-	}
-	return dst
+	var pad [HelloMin - 9]byte
+	return append(dst, pad[:]...)
 }
 
 // DecodeHello decodes a HELLO datagram's nonce.
@@ -154,6 +154,9 @@ func SetNRel(dst []byte, at int, n uint16) {
 
 // AppendRel appends one reliable message (seq, len, whole frames).
 func AppendRel(dst []byte, seq uint32, body []byte) []byte {
+	if len(body) > math.MaxUint16 {
+		panic("protocol: reliable message too large")
+	}
 	dst = appendU32(dst, seq)
 	dst = appendU16(dst, uint16(len(body)))
 	return append(dst, body...)
@@ -200,6 +203,9 @@ func DecodeData(buf []byte, scratch []Rel) (Data, error) {
 	}
 	nrel := int(binary.LittleEndian.Uint16(buf[19:]))
 	p := DataHdr
+	if nrel*RelHdr > len(buf)-p {
+		return Data{}, ErrTruncated
+	}
 	rel := scratch[:0]
 	for i := 0; i < nrel; i++ {
 		if len(buf) < p+RelHdr {

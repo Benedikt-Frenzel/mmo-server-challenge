@@ -230,6 +230,36 @@ func TestFrameStream(t *testing.T) {
 	}
 }
 
+func TestDecodeClientFrame(t *testing.T) {
+	accepted := [][]byte{
+		AppendHelloFrame(nil, "bob"),
+		AppendMove(nil, 1, 0, 0),
+		AppendUse(nil, 1),
+		AppendLayer(nil, 1, 0),
+		AppendEmote(nil, 3),
+	}
+	for _, raw := range accepted {
+		if _, n, err := DecodeClientFrame(raw); err != nil || n != len(raw) {
+			t.Fatalf("client frame %x: %d, %v", raw, n, err)
+		}
+	}
+	server := [][]byte{
+		AppendWelcome(nil, 1, 2, 3, 4, "x"),
+		AppendState(nil, 1, nil),
+		AppendLeave(nil, 1, nil),
+		AppendInfo(nil, 1, "x"),
+		AppendUseResult(nil, 1, 2, 3),
+		AppendHotspot(nil, 1, 2, 3, 4),
+		AppendTickEnd(nil, 1, 2, 3, 4, 5, 6),
+		AppendReject(nil, 3, 15),
+	}
+	for _, raw := range server {
+		if _, _, err := DecodeClientFrame(raw); !errors.Is(err, ErrUnknownOpcode) {
+			t.Fatalf("server frame %x: err = %v, want %v", raw, err, ErrUnknownOpcode)
+		}
+	}
+}
+
 func TestMalformedFrames(t *testing.T) {
 	cases := []struct {
 		name string
@@ -243,6 +273,7 @@ func TestMalformedFrames(t *testing.T) {
 		{"move trailing byte", "0e0002000000000000803f000000bf00", ErrBadPayload},
 		{"move short", "0c0002000000000000803f000000", ErrBadPayload},
 		{"move nan", "0d0002010000000000c07f00000000", ErrBadPayload},
+		{"move inf", "0d000201000000000000000000807f", ErrBadPayload},
 		{"hello bad str len", "04000103626f", ErrBadPayload},
 		{"hello invalid utf8", "04000102c328", ErrBadPayload},
 		{"use extra", "0600030700000000", ErrBadPayload},
@@ -286,6 +317,19 @@ func TestOversizedString(t *testing.T) {
 	binary.LittleEndian.PutUint16(raw, uint16(len(raw)-2))
 	if _, _, err := DecodeFrame(raw); err != nil {
 		t.Fatalf("complete 255-byte name: %v", err)
+	}
+}
+
+func TestAppendStrUTF8Truncation(t *testing.T) {
+	s := strings.Repeat("a", 254) + "é" // 256 bytes, the last rune straddles 255
+	raw := AppendWelcome(nil, 1, 2, 3, 4, s)
+	f, _, err := DecodeFrame(raw)
+	if err != nil {
+		t.Fatalf("DecodeFrame: %v", err)
+	}
+	p := f.Payload[16:]
+	if n := int(p[0]); n != 254 || string(p[1:1+n]) != strings.Repeat("a", 254) {
+		t.Fatalf("name = %d bytes %q", n, p[1:])
 	}
 }
 
@@ -424,6 +468,20 @@ func TestDataDecodeReusesScratch(t *testing.T) {
 	}
 }
 
+func TestDecodeDataForgedNRel(t *testing.T) {
+	d, at := AppendDataHeader(nil, 1, 1, 1, 1, 0, 1)
+	SetNRel(d, at, 65535)
+	var err error
+	if got := testing.AllocsPerRun(100, func() {
+		sinkData, err = DecodeData(d, nil)
+	}); got != 0 {
+		t.Fatalf("DecodeData: %v allocs/op", got)
+	}
+	if !errors.Is(err, ErrTruncated) {
+		t.Fatalf("err = %v, want %v", err, ErrTruncated)
+	}
+}
+
 func TestMalformedDatagrams(t *testing.T) {
 	cases := []struct {
 		name string
@@ -550,6 +608,26 @@ func TestHotPathsZeroAlloc(t *testing.T) {
 		sinkData, _ = DecodeData(data, scratch)
 	}); got != 0 {
 		t.Fatalf("DecodeData: %v allocs/op", got)
+	}
+}
+
+func TestLengthOverflowPanics(t *testing.T) {
+	cases := []struct {
+		name string
+		fn   func()
+	}{
+		{"frame", func() { AppendFrame(nil, ExtShopBuy, make([]byte, math.MaxUint16)) }},
+		{"rel", func() { AppendRel(nil, 1, make([]byte, math.MaxUint16+1)) }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			defer func() {
+				if recover() == nil {
+					t.Fatal("no panic")
+				}
+			}()
+			c.fn()
+		})
 	}
 }
 

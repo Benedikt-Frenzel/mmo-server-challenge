@@ -100,6 +100,19 @@ func DecodeFrame(buf []byte) (Frame, int, error) {
 	return Frame{Opcode: op, Payload: payload}, 2 + n, nil
 }
 
+// DecodeClientFrame decodes a frame a client may send: a core client opcode
+// (HELLO..LAYER) or an extension. Server-only core opcodes are rejected.
+func DecodeClientFrame(buf []byte) (Frame, int, error) {
+	f, n, err := DecodeFrame(buf)
+	if err != nil {
+		return Frame{}, 0, err
+	}
+	if f.Opcode < ExtFirst && (f.Opcode < OpHello || f.Opcode > OpLayer) {
+		return Frame{}, 0, ErrUnknownOpcode
+	}
+	return f, n, nil
+}
+
 // validateCore checks a core frame's payload against its fixed layout.
 func validateCore(op uint8, p []byte) error {
 	switch op {
@@ -201,11 +214,13 @@ func begin(dst []byte, op uint8) ([]byte, int) {
 
 // end patches the length of the frame started at at.
 func end(dst []byte, at int) []byte {
-	binary.LittleEndian.PutUint16(dst[at:], uint16(len(dst)-at-2))
+	n := len(dst) - at - 2
+	if n > math.MaxUint16 {
+		panic("protocol: frame too large")
+	}
+	binary.LittleEndian.PutUint16(dst[at:], uint16(n))
 	return dst
 }
-
-func appendU8(dst []byte, v uint8) []byte { return append(dst, v) }
 
 func appendU16(dst []byte, v uint16) []byte {
 	return binary.LittleEndian.AppendUint16(dst, v)
@@ -224,11 +239,15 @@ func appendF32(dst []byte, v float32) []byte {
 }
 
 // appendStr writes the u8-length-prefixed string form of the wire format.
-// Strings longer than 255 bytes are truncated, the most the length byte holds.
+// Strings longer than 255 bytes are truncated on a UTF-8 rune boundary, the
+// most the length byte holds.
 func appendStr(dst []byte, s string) []byte {
 	n := len(s)
 	if n > 255 {
 		n = 255
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
 	}
 	dst = append(dst, byte(n))
 	return append(dst, s[:n]...)
@@ -263,7 +282,7 @@ func AppendUse(dst []byte, seq uint32) []byte {
 func AppendLayer(dst []byte, seq uint32, layer uint8) []byte {
 	dst, at := begin(dst, OpLayer)
 	dst = appendU32(dst, seq)
-	dst = appendU8(dst, layer)
+	dst = append(dst, layer)
 	return end(dst, at)
 }
 
@@ -283,7 +302,7 @@ func AppendStateRecord(dst []byte, id uint32, x, y float32, flags uint8) []byte 
 	dst = appendU32(dst, id)
 	dst = appendF32(dst, x)
 	dst = appendF32(dst, y)
-	return appendU8(dst, flags)
+	return append(dst, flags)
 }
 
 // AppendState appends a STATE frame from packed 13-byte records. A trailing
@@ -343,16 +362,14 @@ func AppendTickEnd(dst []byte, tick, lastMoveSeq uint32, x, y float32, flags, la
 	dst = appendU32(dst, lastMoveSeq)
 	dst = appendF32(dst, x)
 	dst = appendF32(dst, y)
-	dst = appendU8(dst, flags)
-	dst = appendU8(dst, layer)
+	dst = append(dst, flags, layer)
 	return end(dst, at)
 }
 
 // AppendReject appends a REJECT frame.
 func AppendReject(dst []byte, opcode, reason uint8) []byte {
 	dst, at := begin(dst, OpReject)
-	dst = appendU8(dst, opcode)
-	dst = appendU8(dst, reason)
+	dst = append(dst, opcode, reason)
 	return end(dst, at)
 }
 
@@ -361,14 +378,14 @@ func AppendReject(dst []byte, opcode, reason uint8) []byte {
 // AppendDumpsterStart appends a DUMPSTER_START frame (0xA1, client -> server).
 func AppendDumpsterStart(dst []byte, dumpsterID uint8) []byte {
 	dst, at := begin(dst, ExtDumpsterStart)
-	dst = appendU8(dst, dumpsterID)
+	dst = append(dst, dumpsterID)
 	return end(dst, at)
 }
 
 // AppendDumpsterFinish appends a DUMPSTER_FINISH frame (0xA2, client -> server).
 func AppendDumpsterFinish(dst []byte, dumpsterID uint8, pressTicks []uint16) []byte {
 	dst, at := begin(dst, ExtDumpsterFinish)
-	dst = appendU8(dst, dumpsterID)
+	dst = append(dst, dumpsterID)
 	dst = appendU16(dst, uint16(len(pressTicks)))
 	for _, t := range pressTicks {
 		dst = appendU16(dst, t)
@@ -379,8 +396,7 @@ func AppendDumpsterFinish(dst []byte, dumpsterID uint8, pressTicks []uint16) []b
 // AppendShopBuy appends a SHOP_BUY frame (0xA3, client -> server).
 func AppendShopBuy(dst []byte, itemType, itemID uint8) []byte {
 	dst, at := begin(dst, ExtShopBuy)
-	dst = appendU8(dst, itemType)
-	dst = appendU8(dst, itemID)
+	dst = append(dst, itemType, itemID)
 	return end(dst, at)
 }
 
@@ -394,7 +410,7 @@ func AppendSplatThrow(dst []byte, dx, dy int8, trashKind uint8) []byte {
 // AppendEmote appends an EMOTE frame (0xA5, client -> server).
 func AppendEmote(dst []byte, emoteKind uint8) []byte {
 	dst, at := begin(dst, ExtEmote)
-	dst = appendU8(dst, emoteKind)
+	dst = append(dst, emoteKind)
 	return end(dst, at)
 }
 
@@ -409,19 +425,16 @@ func AppendChat(dst []byte, text string) []byte {
 func AppendProfile(dst []byte, caps uint64, unlockedLayerMask, ownedHatMask, equippedHat uint8) []byte {
 	dst, at := begin(dst, ExtProfile)
 	dst = appendU64(dst, caps)
-	dst = appendU8(dst, unlockedLayerMask)
-	dst = appendU8(dst, ownedHatMask)
-	dst = appendU8(dst, equippedHat)
+	dst = append(dst, unlockedLayerMask, ownedHatMask, equippedHat)
 	return end(dst, at)
 }
 
 // AppendDumpsterRes appends a DUMPSTER_RES frame (0xA2, server -> client).
 func AppendDumpsterRes(dst []byte, kind, dumpsterID uint8, seedOrReward uint32, bonusHat uint8) []byte {
 	dst, at := begin(dst, ExtDumpsterRes)
-	dst = appendU8(dst, kind)
-	dst = appendU8(dst, dumpsterID)
+	dst = append(dst, kind, dumpsterID)
 	dst = appendU32(dst, seedOrReward)
-	dst = appendU8(dst, bonusHat)
+	dst = append(dst, bonusHat)
 	return end(dst, at)
 }
 
