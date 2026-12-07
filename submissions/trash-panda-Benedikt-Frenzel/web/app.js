@@ -939,6 +939,8 @@ function dumpFail() {
   if (dump.done) return;
   dump.done = true;
   dump.result = 'fail';
+  dump.flashGood = false;
+  drawStages();
   $('#dump-sub').textContent = 'The watchdog woke up…';
   sfx.bark();
   if (!dump.practice) sendFinish();
@@ -947,6 +949,7 @@ function dumpFail() {
 function dumpSend() {
   // Three hits. Practice never talks to the server; a real attempt waits for
   // DUMPSTER_RES(kind=1) before anything is celebrated.
+  drawStages();
   if (dump.practice) {
     dump.done = true;
     dump.result = 'win';
@@ -1024,9 +1027,11 @@ function drawDumpsterWheel(now) {
   const target = dump.targets[stage];
   const arcC = ((target % PRY_STAGE) / PRY_STAGE) * TAU;
   const arcHalf = (PRY_WINDOW / PRY_STAGE) * TAU;
-  g.strokeStyle = '#a7e85f';
+  // the next stage's window shares this arc position but sits one lap away
+  const onLap = Math.floor(tick / PRY_STAGE) === stage;
+  g.strokeStyle = onLap ? '#a7e85f' : 'rgba(167,232,95,.22)';
   g.shadowColor = '#a7e85f';
-  g.shadowBlur = 16;
+  g.shadowBlur = onLap ? 16 : 0;
   g.lineWidth = 16; g.lineCap = 'butt';
   g.beginPath(); g.arc(cx, cy, 150, arcC - arcHalf, arcC + arcHalf); g.stroke();
   g.shadowBlur = 0;
@@ -1855,6 +1860,7 @@ function nameWidth(g, name) {
   if (w === undefined) {
     g.font = `800 11px ${FONT}`;
     w = g.measureText(name).width;
+    if (nameWidths.size > 2000) nameWidths.clear();
     nameWidths.set(name, w);
   }
   return w;
