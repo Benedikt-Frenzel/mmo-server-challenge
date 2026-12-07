@@ -9,7 +9,8 @@ import (
 
 // Reference vectors below were printed from crates/common (Rust) directly:
 // SplitMix64, HotspotPath on the open map / the committed city map / a map
-// with almost no hotspot cells (the snap fallback), and step_terrain.
+// that forces one redraw / a map with almost no hotspot cells (the snap
+// fallback), and step_terrain.
 
 func openTestMap() *Map {
 	cells := make([]uint8, Grid*Grid)
@@ -72,6 +73,12 @@ func TestHotspotAtParity(t *testing.T) {
 	}
 	snap := newMap(snapCells, 3, 1)
 
+	// The redraw loop: only Layer 0 is hot (the city's hotspot mask), so
+	// the rooftop '8' cell seed 42's period-1 first draw lands on misses.
+	redraw := openTestMap()
+	redraw.Hot = 1
+	redraw.Set(265, 195, 8)
+
 	type hotCase struct {
 		m     *Map
 		seed  uint64
@@ -110,6 +117,10 @@ func TestHotspotAtParity(t *testing.T) {
 		{snap, 42, 0, 0x40b3df8000000000, 0x40b4118000000000},
 		{snap, 42, 1, 0x40b3df8000000000, 0x40b4118000000000},
 		{snap, 42, 2, 0x40b3df8000000000, 0x40b4118000000000},
+
+		// redraw: seed 42 period 1's first draw lands on the rooftop cell
+		// above, the second draw stands.
+		{redraw, 42, 1, 0x40b57c78eac632e5, 0x40b14cfa3ecb11d4},
 	}
 	for i, tc := range cases {
 		gotX, gotY := tc.m.HotspotAt(tc.seed, tc.k)
@@ -265,7 +276,10 @@ func TestGenerateWindowsHaveLayer0(t *testing.T) {
 // TestHotspotCellsStayOpen guards the M4 hotspot fix: a 60 s jump must land
 // where a crowd can spread, not in a pocket walled in by hedge and buildings.
 func TestHotspotCellsStayOpen(t *testing.T) {
-	m := Generate(42)
+	m, err := Load(filepath.Join("..", "..", "terrain.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	const radius = 300.0
 	const reach = int(radius / CellSize)
 	standable := func(c, r int) float64 {
@@ -300,22 +314,8 @@ func TestHotspotCellsStayOpen(t *testing.T) {
 			}
 		}
 	}
-	if share := float64(tight) / float64(hot); share > 0.10 {
-		t.Errorf("%.2f%% of hotspot cells have <85%% standable Layer 0 within %.0f units, want <= 10%%", 100*share, radius)
-	}
-
-	// The worst first-200 seed-42 period must still leave a crowd room.
-	p := m.NewHotspotPath(42)
-	worst, worstK := 1.0, 0
-	for k := 0; k < 200; k++ {
-		x, y := p.At()
-		if s := standable(cellOfF64(float64(x)), cellOfF64(float64(y))); s < worst {
-			worst, worstK = s, k
-		}
-		p.Advance()
-	}
-	if worst < 0.80 {
-		t.Errorf("seed 42 period %d: %.0f%% standable Layer 0 within %.0f units, want >= 80%%", worstK, 100*worst, radius)
+	if tight != 0 {
+		t.Errorf("%d of %d hotspot cells have <85%% standable Layer 0 within %.0f units, want 0", tight, hot, radius)
 	}
 }
 

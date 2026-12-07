@@ -113,7 +113,7 @@ The server is structured into **five deep modules** separated by clean **seams**
   2. Every allowed `(cell, layer)` pair is mutually reachable.
   3. Every aligned 10×10-cell window has open Layer 0 ground.
   4. Every free `(cell, layer)` pair is reachable using free layers (`0` and `1`) only.
-  5. Street-level parks and compact buildings keep every hotspot-eligible cell at ≥ 85% standable Layer 0 ground within 300 units (worst seed-42 period ≥ 80%); wide avenues ensure ≥ 95% of hotspot-chasing bots arrive before each 60 s jump (limit is 50%).
+  5. Street-level parks and compact buildings keep every hotspot-eligible cell at ≥ 85% standable Layer 0 ground within 300 units; wide avenues ensure ≥ 95% of hotspot-chasing bots arrive before each 60 s jump (limit is 50%).
 - **Static Landmarks (deterministic from map seed, shared by server & browser client):**
   - **10 Trash King Hideouts** (spread across districts, interaction radius 80 units) for shopping.
   - **40 Gold Dumpsters** (20 in Parks/Alleys on Layer 0/1, 10 in Sewers on Layer 2, 10 on Rooftops on Layer 3).
