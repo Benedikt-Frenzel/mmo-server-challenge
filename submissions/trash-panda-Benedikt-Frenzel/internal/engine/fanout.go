@@ -2,7 +2,6 @@ package engine
 
 import (
 	"math"
-	"slices"
 
 	"trash-panda/internal/protocol"
 	"trash-panda/internal/terrain"
@@ -12,8 +11,9 @@ import (
 // so workers never share writable memory.
 type fanWorker struct {
 	id     int
-	cand   []uint64 // this viewer's visible players, packed (id<<32 | slot)
-	merged []uint64 // next visible set
+	gen    uint64   // stamp generation, bumped by 2 per viewer
+	stamp  []uint64 // per slot: generation | player id, sized MaxPlayers
+	next   []uint64 // this viewer's visible set, packed (id<<32 | slot)
 	leaves []uint32 // ids that left view
 	recs   []byte   // STATE records to send this tick
 }
@@ -48,6 +48,7 @@ func (e *Engine) fanout() {
 }
 
 func (e *Engine) fanLoop(w *fanWorker) {
+	defer e.poolWG.Done()
 	for range e.fanStart {
 		for {
 			i := int(e.fanNext.Add(1)) - 1
@@ -65,14 +66,25 @@ func (e *Engine) fanLoop(w *fanWorker) {
 	}
 }
 
-// fanPlayer builds one viewer's tick: AOI scan, sorted visible-ID merge-diff
-// (INFO for entrants, LEAVE for leavers), STATE records and TICK_END.
+// fanPlayer builds one viewer's tick: AOI scan, generation-stamped visible-set
+// diff (INFO for entrants, LEAVE for leavers), STATE records and TICK_END.
 func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 	vx, vy := e.x[v], e.y[v]
 	tick := e.tick
 	prev := e.vis[v]
-	cand := w.cand[:0]
 	w.recs = w.recs[:0]
+	w.next = w.next[:0]
+	w.leaves = w.leaves[:0]
+
+	w.gen += 2
+	if w.gen >= 1<<32 { // the generation half of the stamp wrapped
+		clear(w.stamp)
+		w.gen = 2
+	}
+	was, kept := w.gen<<32, (w.gen+1)<<32
+	for _, p := range prev {
+		w.stamp[uint32(p)] = was | uint64(uint32(p>>32))
+	}
 
 	g := &e.grid
 	rowLo := cellAxis(vy - aoiKeep)
@@ -95,63 +107,47 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		row := gy * terrain.Grid
 		a := g.start[row+x0]
 		b := g.start[row+x1+1]
-		for k := a; k < b; k++ {
-			s := int32(g.items[k])
+		slots := g.slot[a:b]
+		pxs := g.px[a:b]
+		pys := g.py[a:b]
+		gids := g.gid[a:b]
+		for k := range slots {
+			s := int32(slots[k])
 			if s == v {
 				continue
 			}
-			ddx := e.x[s] - vx
-			dey := e.y[s] - vy
+			ddx := pxs[k] - vx
+			dey := pys[k] - vy
 			d2 := ddx*ddx + dey*dey
 			if d2 > aoiKeep2 {
 				continue
 			}
-			id := e.id[s]
-			if idx := searchVisible(prev, id); idx >= 0 {
-				cand = append(cand, prev[idx])
-			} else if d2 <= aoiRadius2 {
-				cand = append(cand, uint64(id)<<32|uint64(uint32(s)))
+			id := gids[k]
+			seen := w.stamp[s] == was|uint64(id)
+			if !seen && d2 > aoiRadius2 {
+				continue
 			}
-		}
-	}
-	slices.Sort(cand)
-
-	merged := w.merged[:0]
-	leaves := w.leaves[:0]
-	i, j := 0, 0
-	for i < len(prev) || j < len(cand) {
-		switch {
-		case j >= len(cand) || i < len(prev) && prev[i] < cand[j]:
-			leaves = append(leaves, uint32(prev[i]>>32))
-			i++
-		case i >= len(prev) || cand[j] < prev[i]:
-			id := uint32(cand[j] >> 32)
-			s := int32(uint32(cand[j]))
-			e.rel[v] = protocol.AppendInfo(e.rel[v], id, e.names[s])
-			w.addRecord(e, s)
-			merged = append(merged, cand[j])
-			j++
-		default:
-			s := int32(uint32(cand[j]))
-			id := uint32(cand[j] >> 32)
-			ddx := e.x[s] - vx
-			dey := e.y[s] - vy
-			if ddx*ddx+dey*dey <= nearRadius2 || (tick+id)%farEvery == 0 {
+			w.stamp[s] = kept | uint64(id)
+			w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
+			if !seen {
+				e.rel[v] = protocol.AppendInfo(e.rel[v], id, e.names[s])
+				w.addRecord(e, s)
+			} else if d2 <= nearRadius2 || (tick+id)%farEvery == 0 {
 				w.addRecord(e, s)
 			}
-			merged = append(merged, cand[j])
-			i++
-			j++
 		}
 	}
-	for off := 0; off < len(leaves); off += leaveChunk {
-		end := min(off+leaveChunk, len(leaves))
-		e.rel[v] = protocol.AppendLeave(e.rel[v], tick, leaves[off:end])
+
+	for _, p := range prev {
+		if w.stamp[uint32(p)] != kept|uint64(uint32(p>>32)) {
+			w.leaves = append(w.leaves, uint32(p>>32))
+		}
 	}
-	e.vis[v] = append(e.vis[v][:0], merged...)
-	w.merged = merged
-	w.leaves = leaves[:0]
-	w.cand = cand
+	for off := 0; off < len(w.leaves); off += leaveChunk {
+		end := min(off+leaveChunk, len(w.leaves))
+		e.rel[v] = protocol.AppendLeave(e.rel[v], tick, w.leaves[off:end])
+	}
+	e.vis[v] = append(e.vis[v][:0], w.next...)
 
 	unrel := e.unrel[v][:0]
 	recs := w.recs
@@ -173,21 +169,4 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 func (w *fanWorker) addRecord(e *Engine, s int32) {
 	off := int(s) * protocol.StateRecordSize
 	w.recs = append(w.recs, e.recs[off:off+protocol.StateRecordSize]...)
-}
-
-// searchVisible binary-searches a sorted visible set for an id.
-func searchVisible(vis []uint64, id uint32) int {
-	lo, hi := 0, len(vis)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if uint32(vis[mid]>>32) < id {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	if lo < len(vis) && uint32(vis[lo]>>32) == id {
-		return lo
-	}
-	return -1
 }

@@ -165,14 +165,18 @@ type harness struct {
 }
 
 func newHarness(t *testing.T) *harness {
-	return newHarnessWorkers(t, 1)
+	return newHarnessN(t, 1, 32)
 }
 
 func newHarnessWorkers(t *testing.T, workers int) *harness {
+	return newHarnessN(t, workers, 32)
+}
+
+func newHarnessN(t *testing.T, workers, maxPlayers int) *harness {
 	t.Helper()
 	m := terrain.Generate(1)
 	a := transport.NewInMemoryAdapter(workers)
-	e := New(Config{MaxPlayers: 32, Workers: workers, HotspotSeed: 42}, m, a, nil)
+	e := New(Config{MaxPlayers: maxPlayers, Workers: workers, HotspotSeed: 42}, m, a, nil)
 	h := &harness{t: t, e: e, a: a, m: m, now: time.Unix(1_000_000, 0)}
 	a.Tick(h.now)
 	return h
@@ -200,9 +204,9 @@ func (h *harness) step() []gotFrame {
 }
 
 // join handshakes a client, sends HELLO and runs the join tick.
-func (h *harness) join(c *testClient) {
+func (h *harness) join(c *testClient) []gotFrame {
 	c.send(protocol.AppendHelloFrame(nil, "panda"))
-	h.step()
+	return h.step()
 }
 
 func (h *harness) slot(c *testClient) int32 {
@@ -212,11 +216,6 @@ func (h *harness) slot(c *testClient) int32 {
 		h.t.Fatalf("session %d has no slot", c.session)
 	}
 	return s
-}
-
-func (h *harness) setPos(c *testClient, x, y float32) {
-	s := h.slot(c)
-	h.e.x[s], h.e.y[s] = x, y
 }
 
 func framesFor(fs []gotFrame, session uint32) []gotFrame {
@@ -329,6 +328,9 @@ func TestJoinFlow(t *testing.T) {
 	y := math.Float32frombits(binary.LittleEndian.Uint32(w[12:]))
 	if id != h.e.id[h.slot(c)] || tick != 0 {
 		t.Fatalf("WELCOME id %d tick %d", id, tick)
+	}
+	if id == 0 {
+		t.Fatal("first player id must be non-zero")
 	}
 	if !h.m.Allows(x, y, 0) {
 		t.Fatalf("spawn (%v, %v) is not on layer-0 ground", x, y)
@@ -457,13 +459,25 @@ func TestVisibilityLeaveBeyondAndDisconnect(t *testing.T) {
 
 	// Beyond the 155-unit keep radius: LEAVE.
 	h.e.x[sb] = 1200
-	fs := framesFor(h.step(), a.session)
+	stepFrames := h.step()
+	fs := framesFor(stepFrames, a.session)
 	leave, ok := findOp(fs, protocol.OpLeave)
 	if !ok {
 		t.Fatalf("no LEAVE after moving beyond 155: %v", opsOf(fs))
 	}
 	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idB {
 		t.Fatalf("LEAVE ids = %v, want [%d]", ids, idB)
+	}
+	// The other direction too, with an odd player id (id bit 0 set): the
+	// generation stamp must still tell "was visible" from "kept".
+	idA := h.e.id[sa]
+	fs = framesFor(stepFrames, b.session)
+	leave, ok = findOp(fs, protocol.OpLeave)
+	if !ok {
+		t.Fatalf("no LEAVE for odd id %d: %v", idA, opsOf(fs))
+	}
+	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idA {
+		t.Fatalf("odd-id LEAVE ids = %v, want [%d]", ids, idA)
 	}
 
 	// Back in view, then disconnect: LEAVE again.
@@ -594,8 +608,8 @@ func TestUseCooldownRewardAndBalance(t *testing.T) {
 	if outcome >= uint16(len(useWeights)) {
 		t.Fatalf("outcome %d out of table", outcome)
 	}
-	if balance != useRewards[outcome] || h.e.balance[s] != balance || h.e.caps[s] != balance {
-		t.Fatalf("balance %d (engine %d, caps %d), want reward %d", balance, h.e.balance[s], h.e.caps[s], useRewards[outcome])
+	if balance != useRewards[outcome] || h.e.balance[s] != balance {
+		t.Fatalf("balance %d (engine %d), want reward %d", balance, h.e.balance[s], useRewards[outcome])
 	}
 
 	// On cooldown for the next 19 ticks.
@@ -769,6 +783,7 @@ func TestHotspotBroadcastAt1200(t *testing.T) {
 
 func TestParallelFanout(t *testing.T) {
 	h := newHarnessWorkers(t, 4)
+	defer h.e.Close()
 	const n = 8
 	cs := make([]*testClient, n)
 	for i := range cs {
@@ -856,9 +871,234 @@ func TestRulesSeam(t *testing.T) {
 	if rules.uses != 1 {
 		t.Fatalf("OnUseReward calls = %d, want 1", rules.uses)
 	}
-	if e.caps[s] < 1000 {
-		t.Fatalf("caps = %d, want the rules bonus", e.caps[s])
+	if e.caps[s] != 1000 {
+		t.Fatalf("caps = %d, want exactly the rules bonus (no double credit)", e.caps[s])
 	}
+}
+
+func visHas(vis []uint64, id uint32) bool {
+	for _, p := range vis {
+		if uint32(p>>32) == id {
+			return true
+		}
+	}
+	return false
+}
+
+func TestDuplicateHello(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	c.send(protocol.AppendHelloFrame(nil, "again"))
+	wantReject(t, framesFor(h.step(), c.session), protocol.OpHello, rejectBadState)
+}
+
+func TestMaxPlayersFull(t *testing.T) {
+	h := newHarnessN(t, 1, 1)
+	a := h.addClient()
+	b := h.addClient()
+	fs := h.join(a)
+	if _, ok := h.e.slotOf.get(b.session); ok {
+		t.Fatal("a session beyond MaxPlayers was kept")
+	}
+	if len(framesFor(fs, b.session)) != 0 {
+		t.Fatal("a session beyond MaxPlayers got frames")
+	}
+	if _, ok := h.e.slotOf.get(a.session); !ok {
+		t.Fatal("the first session was lost")
+	}
+}
+
+func TestSlotReuseAfterDisconnect(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	h.join(a)
+	sa := h.slot(a)
+	a.inject(protocol.AppendBye(nil, a.session))
+	h.step()
+	if _, ok := h.e.slotOf.get(a.session); ok {
+		t.Fatal("disconnected session still mapped")
+	}
+	b := h.addClient()
+	fs := h.join(b)
+	sb := h.slot(b)
+	if sb != sa {
+		t.Fatalf("reused slot = %d, want %d", sb, sa)
+	}
+	if _, ok := findOp(framesFor(fs, b.session), protocol.OpWelcome); !ok {
+		t.Fatal("new player on a reused slot got no WELCOME")
+	}
+}
+
+func TestSlotTableCollisionDelete(t *testing.T) {
+	tbl := newSlotTable(16) // mask 31
+	byHome := make(map[uint32][]uint32)
+	for k := uint32(1); k <= 256; k++ {
+		byHome[tbl.home(k)] = append(byHome[tbl.home(k)], k)
+	}
+	var keys []uint32
+	for _, g := range byHome {
+		if len(g) >= 3 {
+			keys = g[:3]
+			break
+		}
+	}
+	if len(keys) != 3 {
+		t.Fatal("no colliding keys")
+	}
+	for _, k := range keys {
+		tbl.put(k, int32(k))
+	}
+	tbl.del(keys[1])
+	for _, k := range []uint32{keys[0], keys[2]} {
+		if v, ok := tbl.get(k); !ok || v != int32(k) {
+			t.Fatalf("key %d lost after deleting a colliding key: %d %v", k, v, ok)
+		}
+	}
+	if _, ok := tbl.get(keys[1]); ok {
+		t.Fatal("deleted key still found")
+	}
+	// The freed entry is reusable and still reachable.
+	reuse := keys[2] + 32 // same home bucket as keys[2]
+	tbl.put(reuse, int32(reuse))
+	if v, ok := tbl.get(reuse); !ok || v != int32(reuse) {
+		t.Fatalf("reused key %d not found: %d %v", reuse, v, ok)
+	}
+}
+
+func TestVisibilityHysteresis(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	idB := h.e.id[sb]
+
+	h.e.x[sb], h.e.y[sb] = 1152, 1000 // 152 units: outside the entry radius
+	fs := framesFor(h.step(), a.session)
+	if stateHas(fs, idB) || countOp(fs, protocol.OpInfo) != 0 || visHas(h.e.vis[sa], idB) {
+		t.Fatal("entered view at 152 units (entry radius is 150)")
+	}
+
+	h.e.x[sb] = 1148 // 148 units: enters
+	fs = framesFor(h.step(), a.session)
+	if !visHas(h.e.vis[sa], idB) || countOp(fs, protocol.OpInfo) != 1 {
+		t.Fatal("did not enter view at 148 units")
+	}
+
+	h.e.x[sb] = 1152 // 152 units: inside the 155 keep radius, stays
+	h.step()
+	if !visHas(h.e.vis[sa], idB) {
+		t.Fatal("dropped at 152 units after being visible (no hysteresis)")
+	}
+
+	h.e.x[sb] = 1200 // beyond 155: LEAVE
+	fs = framesFor(h.step(), a.session)
+	if _, ok := findOp(fs, protocol.OpLeave); !ok || visHas(h.e.vis[sa], idB) {
+		t.Fatal("no LEAVE beyond 155 units")
+	}
+
+	h.e.x[sb] = 1148 // re-entry sends INFO again
+	fs = framesFor(h.step(), a.session)
+	info, ok := findOp(fs, protocol.OpInfo)
+	if !ok || binary.LittleEndian.Uint32(info.payload) != idB {
+		t.Fatalf("no INFO on re-entry: %v", opsOf(fs))
+	}
+}
+
+func TestLayerRejectEdgeCases(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	s := h.slot(c)
+
+	c.send(protocol.AppendLayer(nil, 1, 4))
+	wantReject(t, framesFor(h.step(), c.session), protocol.OpLayer, rejectLayer)
+
+	// A locked layer on a cell that does not allow it: the map is checked
+	// first, so the reason is 16, not 17.
+	c0, r0, ok := findCell(h.m, func(mask uint8) bool { return mask == 1 })
+	if !ok {
+		t.Fatal("no layer-0-only cell")
+	}
+	x, y := centre(c0, r0)
+	h.e.x[s], h.e.y[s] = x, y
+	c.send(protocol.AppendLayer(nil, 2, 2))
+	wantReject(t, framesFor(h.step(), c.session), protocol.OpLayer, rejectLayer)
+	if h.e.layer[s] != 0 {
+		t.Fatal("rejected LAYER changed the layer")
+	}
+}
+
+func TestUseTickZeroAndTwiceInOneTick(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	// HELLO and two USEs in the same tick: tick 0, then the cooldown rejects.
+	c.send(protocol.AppendHelloFrame(nil, "panda"), protocol.AppendUse(nil, 1), protocol.AppendUse(nil, 2))
+	fs := framesFor(h.step(), c.session)
+	if h.e.tick != 1 {
+		t.Fatalf("tick = %d, want the USE was handled on tick 0", h.e.tick)
+	}
+	res, ok := findOp(fs, protocol.OpResult)
+	if !ok {
+		t.Fatalf("no RESULT for the first USE on tick 0: %v", opsOf(fs))
+	}
+	if seq := binary.LittleEndian.Uint32(res.payload); seq != 1 {
+		t.Fatalf("RESULT seq = %d, want 1", seq)
+	}
+	if n := countOp(fs, protocol.OpResult); n != 1 {
+		t.Fatalf("%d RESULTs, want 1", n)
+	}
+	wantReject(t, fs, protocol.OpUse, rejectTooSoon)
+}
+
+func TestWorldEdgeVisibility(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	for _, tc := range []struct{ ax, ay, bx, by float32 }{
+		{0, 0, 10, 10},
+		{10000, 10000, 9990, 9990},
+	} {
+		h.e.vis[sa] = h.e.vis[sa][:0]
+		h.e.vis[sb] = h.e.vis[sb][:0]
+		h.e.x[sa], h.e.y[sa] = tc.ax, tc.ay
+		h.e.x[sb], h.e.y[sb] = tc.bx, tc.by
+		fs := framesFor(h.step(), a.session)
+		if !stateHas(fs, h.e.id[sb]) {
+			t.Fatalf("no STATE at world corner (%v, %v)", tc.ax, tc.ay)
+		}
+	}
+}
+
+func TestUnjoinedSessionTimeout(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.step() // CONNECT is processed: a slot exists, no HELLO yet
+	if _, ok := h.e.slotOf.get(c.session); !ok {
+		t.Fatal("connected session has no slot")
+	}
+	for i := 0; i < 5*h.e.cfg.TickRate; i++ {
+		h.step()
+	}
+	if _, ok := h.e.slotOf.get(c.session); ok {
+		t.Fatal("session without HELLO survived past 5 s")
+	}
+}
+
+func TestCloseIdempotent(t *testing.T) {
+	h := newHarnessWorkers(t, 4)
+	c := h.addClient()
+	h.join(c)
+	h.e.Close()
+	h.e.Close()
 }
 
 // ---------------------------------------------------------------- benchmark
@@ -872,6 +1112,7 @@ func BenchmarkEngineTick(b *testing.B) {
 	m := terrain.Generate(7)
 	a := transport.NewInMemoryAdapter(workers)
 	e := New(Config{MaxPlayers: players, Workers: workers, HotspotSeed: 42}, m, a, nil)
+	defer e.Close()
 	now := time.Unix(1_000_000, 0)
 
 	clients := make([]*testClient, players)

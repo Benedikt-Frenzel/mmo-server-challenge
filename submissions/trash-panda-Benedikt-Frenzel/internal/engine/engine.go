@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"math"
 	"runtime"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -164,6 +165,8 @@ type Engine struct {
 	fanWG     sync.WaitGroup
 	fanNext   atomic.Uint32
 	fanChunks int
+	poolWG    sync.WaitGroup
+	closeOnce sync.Once
 }
 
 // New builds an engine over a terrain map and a transport. rules may be nil.
@@ -207,19 +210,21 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 		recs:      make([]byte, n*protocol.StateRecordSize),
 
 		fanStart: make(chan struct{}, cfg.Workers),
+		nextID:   1,
 	}
 	e.hotX, e.hotY = m.HotspotAt(cfg.HotspotSeed, 0)
 	e.workers = make([]*fanWorker, cfg.Workers)
 	for i := range e.workers {
 		e.workers[i] = &fanWorker{
 			id:     i,
-			cand:   make([]uint64, 0, 64),
-			merged: make([]uint64, 0, 64),
+			stamp:  make([]uint64, n),
+			next:   make([]uint64, 0, 64),
 			leaves: make([]uint32, 0, 64),
 			recs:   make([]byte, 0, 256),
 		}
 	}
 	if cfg.Workers > 1 {
+		e.poolWG.Add(len(e.workers))
 		for _, w := range e.workers {
 			go e.fanLoop(w)
 		}
@@ -227,8 +232,18 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 	return e
 }
 
+// Close stops the fan-out pool and waits for its goroutines. It is idempotent
+// and must not run concurrently with StepTick.
+func (e *Engine) Close() {
+	e.closeOnce.Do(func() {
+		close(e.fanStart)
+		e.poolWG.Wait()
+	})
+}
+
 // Run drives StepTick at the configured tick rate until ctx is done.
 func (e *Engine) Run(ctx context.Context) error {
+	defer e.Close()
 	t := time.NewTicker(time.Second / time.Duration(e.cfg.TickRate))
 	defer t.Stop()
 	for {
@@ -265,17 +280,33 @@ func (e *Engine) StepTick(now time.Time) {
 	e.inBuf = evs[:0]
 
 	e.tx.Tick(now)
+	if e.tick%uint32(e.cfg.TickRate) == 0 {
+		e.sweepPending()
+	}
 	e.move()
 	if k := e.tick / hotspotEvery; k != e.hotPeriod {
 		e.jumpHotspot(k)
 	}
 	e.grid.build(e)
-	e.encodeRecords()
 	if e.rules != nil {
 		e.rules.OnTick(e.tickCtx())
 	}
+	e.encodeRecords()
 	e.fanout()
 	e.tick++
+}
+
+// sweepPending drops sessions that connected but never sent HELLO after 5 s.
+func (e *Engine) sweepPending() {
+	limit := uint32(5 * e.cfg.TickRate)
+	for s := int32(0); s < e.nextSlot; s++ {
+		if e.session[s] == 0 || e.joined[s] || e.tick-e.lastUse[s] < limit {
+			continue
+		}
+		session := e.session[s]
+		e.tx.DropSession(session)
+		e.onDisconnect(session)
+	}
 }
 
 func (e *Engine) tickCtx() TickContext {
@@ -309,6 +340,7 @@ func (e *Engine) onConnect(session uint32) {
 	}
 	e.session[slot] = session
 	e.joined[slot] = false
+	e.lastUse[slot] = e.tick // HELLO deadline starts at connect
 	e.slotOf.put(session, slot)
 }
 
@@ -340,6 +372,9 @@ func (e *Engine) removeActive(slot int32) {
 }
 
 func (e *Engine) join(slot int32, payload []byte) {
+	if e.nextID == 0 {
+		e.nextID = 1
+	}
 	id := e.nextID
 	e.nextID++
 	x, y := e.m.RandomSpawn(&e.rng)
@@ -441,7 +476,6 @@ func (e *Engine) onUse(slot int32, seq uint32) {
 	e.lastUse[slot] = e.tick
 	outcome, reward := rollUse(e.rng.Below(useTotalWeight))
 	e.balance[slot] += reward
-	e.caps[slot] += reward
 	e.rel[slot] = protocol.AppendUseResult(e.rel[slot], seq, outcome, e.balance[slot])
 	if e.rules != nil {
 		p := e.playerExt(slot)
@@ -540,7 +574,7 @@ func cleanName(payload []byte, id uint32) string {
 		}
 	}
 	if n > len(buf) {
-		return "raccoon" + itoa(id)
+		return "raccoon" + strconv.FormatUint(uint64(id), 10)
 	}
 	for n > 0 && buf[n-1] == ' ' {
 		n--
@@ -550,7 +584,7 @@ func cleanName(payload []byte, id uint32) string {
 		start++
 	}
 	if start == n {
-		return "raccoon" + itoa(id)
+		return "raccoon" + strconv.FormatUint(uint64(id), 10)
 	}
 	return string(buf[start:n])
 }
@@ -558,18 +592,4 @@ func cleanName(payload []byte, id uint32) string {
 func isNameByte(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
 		c == ' ' || c == '_' || c == '-' || c == '.'
-}
-
-func itoa(v uint32) string {
-	if v == 0 {
-		return "0"
-	}
-	var b [10]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(b[i:])
 }
