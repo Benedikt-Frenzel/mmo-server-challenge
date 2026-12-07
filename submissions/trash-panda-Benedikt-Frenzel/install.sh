@@ -15,7 +15,7 @@ case "$(uname -m)" in
   *) echo "install.sh: unsupported architecture $(uname -m)" >&2; exit 1 ;;
 esac
 
-if [ -x /usr/local/go/bin/go ] && /usr/local/go/bin/go version | grep -q "^go${GO_VERSION} "; then
+if [ -x /usr/local/go/bin/go ] && [[ "$(/usr/local/go/bin/go version)" == "go version go${GO_VERSION} "* ]]; then
   echo "install.sh: Go ${GO_VERSION} already installed"
 else
   apt-get update -qq

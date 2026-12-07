@@ -27,8 +27,8 @@ the Go process directly. Environment knobs:
 | `GOGC` | `400` | GC target percentage |
 | `GOMEMLIMIT` | `12GiB` | Soft heap limit for the 16 GiB scoring box |
 
-On a real box, run `sudo ./ops/tune-linux.sh` first and then `sudo ./setup.sh` for
-the extra socket-buffer and backlog tuning.
+On a real box, run `sudo ../../ops/tune-linux.sh` first and then `sudo ./setup.sh`
+for the extra socket-buffer and backlog tuning.
 
 ## Controls
 
@@ -57,8 +57,9 @@ testable on its own (the transport even has an in-memory adapter).
 
 - **Zero allocations in the tick loop.** Players live in preallocated
   struct-of-arrays slices; scratch buffers for visible IDs, `STATE`, `LEAVE` and
-  `INFO` are per worker and reused forever. `BenchmarkEngineTick` asserts
-  `0 allocs/op`.
+  `INFO` are per worker and reused forever. `BenchmarkEngineTick` reports
+  `0 allocs/op`, asserted by `TestGameWiredTickDoesNotAllocate`, and workers diff
+  visible sets through a generation-stamped slot array instead of allocating maps.
 - **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded
   once per tick, then worker goroutines merge-diff sorted visible-ID lists:
   `INFO` before the first `STATE`, `LEAVE` past 155 units.
@@ -91,9 +92,5 @@ TIDE_SERVER=127.0.0.1:7000 ./target/release/tide-bridge \
   --web submissions/trash-panda-Benedikt-Frenzel/web
 ```
 
-Open <http://127.0.0.1:8090>. Use `--port 7100` instead on macOS (AirPlay owns 7000).
-
-## Benchmarks
-
-Ramp/hold numbers, tick jitter and profile notes live in
-[BENCHMARKS.md](./BENCHMARKS.md).
+Open <http://127.0.0.1:8090>. The server is Linux-only (`recvmmsg`/`sendmmsg`); on
+macOS, run it inside a Linux container or VM (for example Docker).
