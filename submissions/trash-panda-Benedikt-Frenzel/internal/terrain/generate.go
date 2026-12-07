@@ -10,8 +10,8 @@ package terrain
 //	                          (mask 9 = 0+3) in every district.
 //
 // The layout is a 4x4 grid of 100x100-cell districts. Sewer lines run along
-// the half-district boundaries with a manhole every few cells so Layer 0
-// stays connected, and every building keeps a ramp so its roof is reachable.
+// the half-district boundaries and branch under buildings without blocking
+// street traffic. Every building keeps a ramp so its roof is reachable.
 func Generate(seed uint64) *Map {
 	rng := &SplitMix64{State: seed}
 	cells := make([]uint8, Grid*Grid)
@@ -59,29 +59,20 @@ func Generate(seed uint64) *Map {
 		}
 	}
 
-	// Sewer lattice along the half-district boundaries. Manholes keep Layer 0
-	// passable across each line and connect the tunnels to the streets.
-	for _, at := range []int{50, 150, 250, 350} {
-		for _, vertical := range []bool{true, false} {
-			phase := int(rng.Below(8))
-			for i := 0; i < Grid; i++ {
-				c, r := i, at
-				if vertical {
-					c, r = at, i
-				}
-				if (i+phase)%8 == 0 {
-					cells[r*Grid+c] = 5
-				} else {
-					cells[r*Grid+c] = 4
-				}
-			}
+	// The lattice stays open on both layers, with shortcuts under the
+	// first row of rooftops in each district.
+	for _, at := range [...]int{50, 150, 250, 350} {
+		for i := 0; i < Grid; i++ {
+			cells[i*Grid+at] |= 4
+			cells[at*Grid+i] |= 4
 		}
 	}
-	// A manhole at a crossing would be walled in by four sewer cells on
-	// Layer 0, so crossings stay plain tunnel.
-	for _, c := range []int{50, 150, 250, 350} {
-		for _, r := range []int{50, 150, 250, 350} {
-			cells[r*Grid+c] = 4
+	for dy := 0; dy < 4; dy++ {
+		for dx := 0; dx < 4; dx++ {
+			r := dy*100 + 11
+			for c := dx*100 + 51; c <= dx*100+93; c++ {
+				cells[r*Grid+c] |= 4
+			}
 		}
 	}
 

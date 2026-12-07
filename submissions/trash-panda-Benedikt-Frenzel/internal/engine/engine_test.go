@@ -1168,6 +1168,35 @@ func TestCloseIdempotent(t *testing.T) {
 	h.e.Close()
 }
 
+type socketOwnerTransport struct {
+	*transport.InMemoryAdapter
+	t       *testing.T
+	workers int
+}
+
+func (tx socketOwnerTransport) SendTickBatch(worker int, session, tick uint32, rel, unrel []byte) {
+	sock := int(session & (transport.MaxPorts - 1))
+	if want := sock % tx.workers; worker != want {
+		tx.t.Errorf("socket %d sent by worker %d, want worker %d", sock, worker, want)
+	}
+	tx.InMemoryAdapter.SendTickBatch(worker, session, tick, rel, unrel)
+}
+
+func TestFanoutSocketOwnership(t *testing.T) {
+	const workers = 3
+	h := newHarnessWorkers(t, workers)
+	defer h.e.Close()
+	h.e.tx = socketOwnerTransport{h.a, t, workers}
+	for range transport.MaxPorts * 2 {
+		h.addClient().send(protocol.AppendHelloFrame(nil, "panda"))
+	}
+	h.step()
+	h.step()
+	if len(h.e.active) != transport.MaxPorts*2 {
+		t.Fatalf("joined %d players, want %d", len(h.e.active), transport.MaxPorts*2)
+	}
+}
+
 // ---------------------------------------------------------------- benchmark
 
 // BenchmarkEngineTick measures a steady-state tick with all 1,024 players

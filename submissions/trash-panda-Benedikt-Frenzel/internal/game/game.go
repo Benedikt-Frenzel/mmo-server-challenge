@@ -9,6 +9,7 @@ package game
 
 import (
 	"encoding/binary"
+	"unicode"
 	"unicode/utf8"
 
 	"trash-panda/internal/engine"
@@ -377,8 +378,8 @@ func (g *Game) chat(ctx engine.TickContext, p *engine.PlayerExt, payload []byte)
 	if !utf8.Valid(text) {
 		return
 	}
-	for _, c := range text {
-		if c < 0x20 || c == 0x7f {
+	for _, r := range string(text) {
+		if unicode.IsControl(r) {
 			return
 		}
 	}

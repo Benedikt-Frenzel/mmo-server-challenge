@@ -83,7 +83,7 @@ func parseConfig(args []string) (config, error) {
 		port:        *port,
 		seed:        *seed,
 		terrainPath: *terrainPath,
-		workers:     *workers,
+		workers:     min(*workers, transport.MaxPorts),
 		maxPlayers:  *maxPlayers,
 		pprofAddr:   *pprofAddr,
 	}, nil
@@ -127,6 +127,8 @@ func run() error {
 		return fmt.Errorf("start transport on port %d: %w", cfg.port, err)
 	}
 	defer tx.Close()
+	stopOnCancel := context.AfterFunc(ctx, tx.Stop)
+	defer stopOnCancel()
 
 	defer func() {
 		if dropped, errs := tx.SendStats(); dropped > 0 || errs > 0 {

@@ -127,11 +127,14 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 	return nil
 }
 
+// Stop interrupts pending socket work before the engine shuts down.
+func (a *LinuxUDPAdapter) Stop() { a.closed.Store(true) }
+
 // Close stops the receive goroutines and the sockets. Call it after the
 // engine has stopped using the transport.
 func (a *LinuxUDPAdapter) Close() error {
 	a.once.Do(func() {
-		a.closed.Store(true)
+		a.Stop()
 		// Let the receive loops notice the flag and exit before the fds are
 		// closed, so a recycled fd number can never be polled by mistake.
 		a.wg.Wait()
@@ -223,19 +226,31 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 	}
 	fd := a.fds[sock]
 	done := 0
-	for fd >= 0 && done < b.n {
+send:
+	for fd >= 0 && done < b.n && !a.closed.Load() {
 		n, err := sendmmsg(fd, b.msgs[done:b.n])
+		if err == nil && n > 0 {
+			done += n
+			continue
+		}
 		if err == unix.EINTR {
 			continue
 		}
-		if err != nil {
+		if err != nil && err != unix.EAGAIN && err != unix.EWOULDBLOCK {
 			b.errs.Add(1)
 			break
 		}
-		if n <= 0 {
-			break // kernel buffer full: this tick's copy is lost, reliable resends
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		for !a.closed.Load() {
+			ready, err := unix.Poll(pfd, pollMillis)
+			if err != nil && err != unix.EINTR {
+				b.errs.Add(1)
+				break send
+			}
+			if ready > 0 {
+				break
+			}
 		}
-		done += n
 	}
 	if left := b.n - done; left > 0 {
 		b.dropped.Add(uint64(left))

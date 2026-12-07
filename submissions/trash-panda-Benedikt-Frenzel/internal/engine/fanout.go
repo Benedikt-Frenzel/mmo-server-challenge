@@ -5,12 +5,15 @@ import (
 
 	"trash-panda/internal/protocol"
 	"trash-panda/internal/terrain"
+	"trash-panda/internal/transport"
 )
 
 // fanWorker is one goroutine of the fixed fan-out pool, with its own scratch
 // so workers never share writable memory.
 type fanWorker struct {
 	id     int
+	start  chan struct{}
+	slots  []int32
 	gen    uint64   // stamp generation, bumped by 2 per viewer
 	stamp  []uint64 // per slot: generation | player id, sized MaxPlayers
 	next   []uint64 // this viewer's visible set, packed (id<<32 | slot)
@@ -22,49 +25,41 @@ type fanWorker struct {
 // fanout distributes the active players over the pool and flushes each
 // worker's send batch. The pool is created once; a tick spawns nothing.
 func (e *Engine) fanout() {
-	n := len(e.active)
-	if n == 0 {
+	if len(e.active) == 0 {
 		return
 	}
-	chunks := (n + fanChunk - 1) / fanChunk
 	if len(e.workers) == 1 {
-		w := e.workers[0]
-		for i := 0; i < chunks; i++ {
-			lo := i * fanChunk
-			hi := min(lo+fanChunk, n)
-			for j := lo; j < hi; j++ {
-				e.fanPlayer(w, e.active[j])
-			}
-		}
-		e.tx.FlushWorker(w.id)
+		e.fanPlayers(e.workers[0], e.active)
 		return
 	}
-	e.fanChunks = chunks
-	e.fanNext.Store(0)
+	for _, w := range e.workers {
+		w.slots = w.slots[:0]
+	}
+	for _, slot := range e.active {
+		sock := int(e.session[slot] & (transport.MaxPorts - 1))
+		w := e.workers[sock%len(e.workers)]
+		w.slots = append(w.slots, slot)
+	}
 	e.fanWG.Add(len(e.workers))
-	for range e.workers {
-		e.fanStart <- struct{}{}
+	for _, w := range e.workers {
+		w.start <- struct{}{}
 	}
 	e.fanWG.Wait()
 }
 
 func (e *Engine) fanLoop(w *fanWorker) {
 	defer e.poolWG.Done()
-	for range e.fanStart {
-		for {
-			i := int(e.fanNext.Add(1)) - 1
-			if i >= e.fanChunks {
-				break
-			}
-			lo := i * fanChunk
-			hi := min(lo+fanChunk, len(e.active))
-			for j := lo; j < hi; j++ {
-				e.fanPlayer(w, e.active[j])
-			}
-		}
-		e.tx.FlushWorker(w.id)
+	for range w.start {
+		e.fanPlayers(w, w.slots)
 		e.fanWG.Done()
 	}
+}
+
+func (e *Engine) fanPlayers(w *fanWorker, slots []int32) {
+	for _, slot := range slots {
+		e.fanPlayer(w, slot)
+	}
+	e.tx.FlushWorker(w.id)
 }
 
 // fanPlayer builds one viewer's tick: AOI scan, generation-stamped visible-set

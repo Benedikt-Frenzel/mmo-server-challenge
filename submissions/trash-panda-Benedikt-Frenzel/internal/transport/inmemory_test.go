@@ -657,6 +657,71 @@ func TestMultiDatagramSnapshot(t *testing.T) {
 	}
 }
 
+func TestSnapshotSegmentCap(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	recs := make([]byte, 1024*protocol.StateRecordSize)
+	snapshot := func(tick uint32) []byte {
+		var d []byte
+		for range 30 {
+			d = protocol.AppendState(d, tick, recs)
+		}
+		return protocol.AppendTickEnd(d, tick, 0, 0, 0, 0, 0)
+	}
+
+	a.SendTickBatch(0, c.session, 1, nil, snapshot(1))
+	sent := takeOwned(a)
+	if len(sent) != maxSegs {
+		t.Fatalf("snapshot took %d datagrams, want %d", len(sent), maxSegs)
+	}
+	last := decodeData(t, sent[maxSegs-1])
+	if last.NSeg != maxSegs || last.Seg != maxSegs-1 || !bytes.HasSuffix(last.Unrel, protocol.AppendTickEnd(nil, 1, 0, 0, 0, 0, 0)) {
+		t.Fatal("capped snapshot did not end with TICK_END")
+	}
+
+	// INFO lands behind more reliable messages than the tick can carry.
+	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
+	rel := protocol.AppendInfo(bytes.Repeat(big, maxSegs), 10, "panda")
+	a.SendTickBatch(0, c.session, 2, rel, snapshot(2))
+	sent = takeOwned(a)
+	if len(sent) != maxSegs-1 {
+		t.Fatalf("reliable burst took %d datagrams, want %d", len(sent), maxSegs-1)
+	}
+	for i, dg := range sent {
+		var want []byte
+		if i == len(sent)-1 {
+			want = protocol.AppendTickEnd(nil, 2, 0, 0, 0, 0, 0)
+		}
+		if !bytes.Equal(decodeData(t, dg).Unrel, want) {
+			t.Fatal("snapshot with deferred INFO must send TICK_END without STATE")
+		}
+	}
+	state := protocol.AppendState(nil, 3, protocol.AppendStateRecord(nil, 10, 0, 0, 0))
+	a.SendTickBatch(0, c.session, 3, nil, state)
+	gotInfo, gotState := false, false
+	for _, dg := range takeOwned(a) {
+		d := decodeData(t, dg)
+		for _, r := range d.Rel {
+			if r.Body[2] == protocol.OpInfo {
+				gotInfo = true
+			}
+		}
+		if len(d.Unrel) > 0 {
+			gotState = true
+			if !gotInfo {
+				t.Fatal("STATE was sent before the deferred INFO")
+			}
+		}
+	}
+	if !gotState {
+		t.Fatal("STATE was not resumed with the next snapshot")
+	}
+}
+
 // TestLargeReliableBurstKeepsTickEnd floods the reliable lane with more due
 // chunks than the datagram budget can carry next to a large snapshot: the
 // snapshot (TICK_END included) must still go out whole, and the excess chunks

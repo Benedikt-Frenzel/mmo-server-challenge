@@ -211,13 +211,31 @@ func TestGenerateValidates(t *testing.T) {
 		roof := 0
 		for c := 0; c < Grid; c++ {
 			for r := 0; r < Grid; r++ {
-				if mask := m.Mask(c, r); mask == 8 || mask == 9 {
+				if m.Mask(c, r)&8 != 0 {
 					roof++
 				}
 			}
 		}
 		if share := float64(roof) / float64(Grid*Grid); share < 0.10 || share > 0.12 {
 			t.Errorf("seed %d: %.2f%% rooftop, want 10-12%%", seed, 100*share)
+		}
+	}
+}
+
+func TestSewerStreetOpenings(t *testing.T) {
+	m := Generate(1)
+	for _, line := range []int{50, 150, 250, 350} {
+		for i := 0; i < Grid; i++ {
+			if m.Mask(line, i) != 5 || m.Mask(i, line) != 5 {
+				t.Fatalf("sewer line %d blocks the street at offset %d", line, i)
+			}
+		}
+	}
+	for y := 11; y < Grid; y += 100 {
+		for x := 50; x < Grid; x += 100 {
+			if m.Mask(x, y) != 5 || m.Mask(x+5, y) != 12 || m.Mask(x+43, y) != 5 {
+				t.Fatalf("sewer shortcut at (%d,%d) needs an underground section between manholes", x, y)
+			}
 		}
 	}
 }
@@ -320,6 +338,9 @@ func TestCommittedTerrain(t *testing.T) {
 	m, err := Load(filepath.Join("..", "..", "terrain.txt"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if m.Format() != Generate(1).Format() {
+		t.Fatal("committed terrain differs from generator seed 1")
 	}
 	if m.Free != 3 || m.Hot != 1 {
 		t.Errorf("headers: free %X hotspot %X, want free 3 hotspot 1", m.Free, m.Hot)

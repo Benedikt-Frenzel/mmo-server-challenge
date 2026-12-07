@@ -651,14 +651,10 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	var nrel uint16
 	nrelAt := 0
 
-	// The snapshot is required: when reliable messages are queued, reserve
-	// room for it first so TICK_END can never be squeezed out.
+	// Reserve room for the snapshot while leaving room for reliable progress.
 	relLimit := maxSegs
 	if s.outHead < len(s.out) {
-		relLimit -= unrelSegments(unrel)
-		if relLimit < 0 {
-			relLimit = 0
-		}
+		relLimit = max(1, maxSegs-packSnapshot(unrel, 0, 0, false, nil, nil))
 	}
 
 	// room is the free space in the datagram being built, not in the whole
@@ -666,10 +662,7 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	room := func() int {
 		return protocol.DGramMax - (len(d) - int(starts[len(starts)-1]))
 	}
-	open := func() bool {
-		if len(starts) >= maxSegs {
-			return false
-		}
+	open := func() {
 		if len(starts) > 0 {
 			protocol.SetNRel(d, nrelAt, nrel)
 		}
@@ -677,13 +670,10 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 		starts = append(starts, int32(len(d)))
 		d, nrelAt = protocol.AppendDataHeader(d, s.id, ack, tick, s.nextSeq, uint8(seg), 0)
 		nrel = 0
-		return true
 	}
 
-	for i := s.outHead; i < len(s.out); i++ {
-		if len(starts) >= relLimit {
-			break
-		}
+	i := s.outHead
+	for ; i < len(s.out); i++ {
 		m := &s.out[i]
 		if m.sentTick != neverTick && tick-m.sentTick < ResendTicks {
 			continue
@@ -693,14 +683,15 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 			m.sentTick = tick // cannot fit any datagram; try again later
 			continue
 		}
-		if len(starts) == 0 {
-			if !open() {
-				break
+		if len(starts) == 0 || protocol.RelHdr+len(body) > room() {
+			if len(starts) == relLimit {
+				if relLimit >= maxSegs-1 || !s.hasUnsentInfo(i) {
+					break
+				}
+				// Send introductions ahead of STATE when both lanes cannot fit.
+				relLimit = maxSegs - 1
 			}
-		} else if nrel > 0 && protocol.RelHdr+len(body) > room() {
-			if !open() {
-				break
-			}
+			open()
 		}
 		d = protocol.AppendRel(d, m.seq, body)
 		nrel++
@@ -710,54 +701,20 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 		}
 	}
 
-unrel:
-	for p := 0; p+2 <= len(unrel); {
-		n := int(binary.LittleEndian.Uint16(unrel[p:]))
-		if n == 0 || p+2+n > len(unrel) {
-			break
-		}
-		f := unrel[p : p+2+n]
-		p += 2 + n
-		if len(starts) == 0 {
-			if !open() {
-				break
-			}
-		}
-		if len(f) <= room() {
-			d = append(d, f...)
-			continue
-		}
-		if f[2] == protocol.OpState && len(f) >= 9 && (len(f)-9)%protocol.StateRecordSize == 0 {
-			// Split a STATE frame by records so it fills every datagram.
-			recs := f[9:]
-			for len(recs) >= protocol.StateRecordSize {
-				if room() < 9+protocol.StateRecordSize {
-					if !open() {
-						break unrel
-					}
-				}
-				k := (room() - 9) / protocol.StateRecordSize
-				if k > len(recs)/protocol.StateRecordSize {
-					k = len(recs) / protocol.StateRecordSize
-				}
-				body := 1 + 4 + 2 + k*protocol.StateRecordSize
-				d = append(d, byte(body), byte(body>>8), protocol.OpState)
-				d = append(d, f[3:7]...)
-				d = append(d, byte(k), byte(k>>8))
-				d = append(d, recs[:k*protocol.StateRecordSize]...)
-				recs = recs[k*protocol.StateRecordSize:]
-			}
-			continue
-		}
-		if len(d) > int(starts[len(starts)-1])+protocol.DataHdr {
-			if !open() {
-				break
-			}
-		}
-		if len(f) <= room() {
-			d = append(d, f...)
-		}
+	// STATE must wait if introductions still could not fit.
+	deferState := s.hasUnsentInfo(i)
+
+	free := 0
+	if len(starts) != 0 {
+		free = room()
 	}
+	packSnapshot(unrel, len(starts), free, deferState, open, func(frame, records []byte) {
+		if records == nil {
+			d = append(d, frame...)
+		} else {
+			d = protocol.AppendState(d, binary.LittleEndian.Uint32(frame[3:]), records)
+		}
+	})
 
 	if len(starts) > 0 {
 		protocol.SetNRel(d, nrelAt, nrel)
@@ -772,15 +729,27 @@ unrel:
 	return d, starts
 }
 
-// unrelSegments counts the datagrams unrel needs when packed alone, mirroring
-// the snapshot loop in pack.
-func unrelSegments(unrel []byte) int {
-	segs := 0
-	room := 0
-	open := func() {
-		segs++
-		room = protocol.DGramMax - protocol.DataHdr
+func (s *session) hasUnsentInfo(i int) bool {
+	for ; i < len(s.out); i++ {
+		m := &s.out[i]
+		if m.sentTick != neverTick {
+			continue
+		}
+		for p := int(m.off); p+2 < int(m.off+m.n); {
+			if s.arena[p+2] == protocol.OpInfo {
+				return true
+			}
+			p += 2 + int(binary.LittleEndian.Uint16(s.arena[p:]))
+		}
 	}
+	return false
+}
+
+// packSnapshot uses the same splitting rules for sizing and writing.
+func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), emit func(frame, records []byte)) int {
+	const payloadMax = protocol.DGramMax - protocol.DataHdr
+	const stateHdr = 9
+	const tickEndSize = 21
 	for p := 0; p+2 <= len(unrel); {
 		n := int(binary.LittleEndian.Uint16(unrel[p:]))
 		if n == 0 || p+2+n > len(unrel) {
@@ -788,31 +757,48 @@ func unrelSegments(unrel []byte) int {
 		}
 		f := unrel[p : p+2+n]
 		p += 2 + n
-		if segs == 0 {
-			open()
-		}
-		if len(f) <= room {
-			room -= len(f)
+		op := f[2]
+		if op == protocol.OpState && deferState {
 			continue
 		}
-		if f[2] == protocol.OpState && len(f) >= 9 && (len(f)-9)%protocol.StateRecordSize == 0 {
-			recs := f[9:]
-			for len(recs) >= protocol.StateRecordSize {
-				if room < 9+protocol.StateRecordSize {
+		splittable := op == protocol.OpState && len(f) > stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0
+		recs := f[min(stateHdr, len(f)):]
+		need := len(f)
+		if splittable {
+			need = stateHdr + protocol.StateRecordSize
+		}
+		for {
+			free := room
+			if segs == maxSegs && op != protocol.OpTickEnd {
+				free -= tickEndSize
+			}
+			if need > free {
+				if segs == maxSegs || need > payloadMax {
+					break
+				}
+				segs++
+				room = payloadMax
+				if open != nil {
 					open()
 				}
-				k := (room - 9) / protocol.StateRecordSize
-				if k > len(recs)/protocol.StateRecordSize {
-					k = len(recs) / protocol.StateRecordSize
-				}
-				room -= 9 + k*protocol.StateRecordSize
-				recs = recs[k*protocol.StateRecordSize:]
+				continue
 			}
-			continue
-		}
-		open()
-		if len(f) <= room {
-			room -= len(f)
+			if !splittable {
+				if emit != nil {
+					emit(f, nil)
+				}
+				room -= len(f)
+				break
+			}
+			n := min((free-stateHdr)/protocol.StateRecordSize*protocol.StateRecordSize, len(recs))
+			if emit != nil {
+				emit(f, recs[:n])
+			}
+			room -= stateHdr + n
+			recs = recs[n:]
+			if len(recs) == 0 {
+				break
+			}
 		}
 	}
 	return segs

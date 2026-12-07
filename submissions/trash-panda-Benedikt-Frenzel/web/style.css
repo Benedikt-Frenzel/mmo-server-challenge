@@ -68,8 +68,6 @@ kbd {
 .chip b { font-size: 15px; font-variant-numeric: tabular-nums; }
 .chip .ico { width: 16px; height: 16px; }
 .chip.caps b { color: #8a5c00; }
-.chip.online { background: rgba(18, 53, 38, .92); color: var(--cream); border-color: #06130b; }
-.chip.online label { color: var(--mint); }
 
 .round {
   width: 36px; height: 36px; border-radius: 50%; border: 2px solid var(--ink);
@@ -326,7 +324,7 @@ kbd {
   .status { padding: 5px 8px; font-size: 10px; }
   .chip { padding: 5px 7px; gap: 4px; }
   .chip b { font-size: 12px; }
-  .chip.core, .chip.online { display: none; }
+  .chip.core { display: none; }
   .round { width: 31px; height: 31px; font-size: 13px; }
   #layerbar { top: 54px; left: 6px; padding: 4px; }
   #layerbar button { padding: 4px 7px; font-size: 10px; }

@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"trash-panda/internal/protocol"
@@ -42,9 +41,6 @@ const (
 	stateChunk = 1024
 	leaveChunk = 256
 
-	// fanChunk is how many active players one fan-out work item covers.
-	fanChunk = 64
-
 	// REJECT reasons (docs/PROTOCOL.md -> core frames).
 	rejectBadState    = 1
 	rejectTooSoon     = 15
@@ -61,7 +57,7 @@ var (
 type Config struct {
 	// MaxPlayers is the number of preallocated player slots (default 65,536).
 	MaxPlayers int
-	// Workers is the fan-out worker-pool size (default runtime.NumCPU()).
+	// Workers is the fan-out worker-pool size (default runtime.NumCPU(), capped at 16).
 	Workers int
 	// HotspotSeed seeds the core hotspot path and the simulation RNG.
 	HotspotSeed uint64
@@ -76,6 +72,7 @@ func (c Config) withDefaults() Config {
 	if c.Workers <= 0 {
 		c.Workers = runtime.NumCPU()
 	}
+	c.Workers = min(c.Workers, transport.MaxPorts)
 	if c.TickRate <= 0 {
 		c.TickRate = 20
 	}
@@ -188,10 +185,7 @@ type Engine struct {
 	inBuf []transport.InboundEvent
 
 	workers   []*fanWorker
-	fanStart  chan struct{}
 	fanWG     sync.WaitGroup
-	fanNext   atomic.Uint32
-	fanChunks int
 	poolWG    sync.WaitGroup
 	closeOnce sync.Once
 }
@@ -234,8 +228,7 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 		grid:      newGrid(n),
 		recs:      make([]byte, n*protocol.StateRecordSize),
 
-		fanStart: make(chan struct{}, cfg.Workers),
-		nextID:   1,
+		nextID: 1,
 	}
 	if rules != nil {
 		e.extScratch = make([]PlayerExt, n)
@@ -245,6 +238,7 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 	for i := range e.workers {
 		e.workers[i] = &fanWorker{
 			id:     i,
+			start:  make(chan struct{}, 1),
 			stamp:  make([]uint64, n),
 			next:   make([]uint64, 0, 64),
 			leaves: make([]uint32, 0, 64),
@@ -264,7 +258,9 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 // and must not run concurrently with StepTick.
 func (e *Engine) Close() {
 	e.closeOnce.Do(func() {
-		close(e.fanStart)
+		for _, w := range e.workers {
+			close(w.start)
+		}
 		e.poolWG.Wait()
 	})
 }

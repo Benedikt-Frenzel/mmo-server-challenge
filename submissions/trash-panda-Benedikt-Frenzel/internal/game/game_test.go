@@ -470,6 +470,7 @@ func TestChat(t *testing.T) {
 	chat(0, []byte{0xff})            // invalid UTF-8
 	chat(0, []byte("he\nlo"))        // control char
 	chat(0, []byte("ring\x7f"))      // DEL
+	chat(0, []byte{0xc2, 0x85})      // U+0085
 	chat(0, nil)                     // empty
 	chat(0, make([]byte, chatMax+1)) // too long
 	if len(h.to(0)) != 1 || len(h.to(1)) != 0 {

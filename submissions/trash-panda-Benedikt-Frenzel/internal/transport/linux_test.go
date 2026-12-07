@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"trash-panda/internal/protocol"
 )
 
@@ -163,6 +165,87 @@ func TestLinuxSendStatsDropped(t *testing.T) {
 	dropped, errs := a.SendStats()
 	if dropped != 1 || errs != 0 {
 		t.Fatalf("SendStats = (%d, %d), want (1, 0)", dropped, errs)
+	}
+}
+
+func TestLinuxSendBatchBackpressure(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "resume"
+		if shutdown {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			a := NewLinuxUDPAdapter(1)
+			a.fds[0] = fds[0]
+			defer a.Close()
+			defer unix.Close(fds[1])
+
+			var buf [1]byte
+			fillers := 0
+			for ; ; fillers++ {
+				if _, err := unix.Write(fds[0], buf[:]); err == unix.EAGAIN {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(want byte) {
+				t.Helper()
+				if _, err := unix.Read(fds[1], buf[:]); err != nil || buf[0] != want {
+					t.Fatalf("read (%d, %v), want %d", buf[0], err, want)
+				}
+			}
+			if !shutdown {
+				read(0) // leave room for only the first queued datagram
+				fillers--
+			}
+			for _, value := range []byte{1, 2} {
+				a.emit(0, 0, addrA, []byte{value})
+				msg := &a.workers[0].batches[0].msgs[value-1]
+				msg.Hdr.Name, msg.Hdr.Namelen = nil, 0 // connected socketpair
+			}
+			flushed := make(chan struct{})
+			go func() {
+				a.FlushWorker(0)
+				close(flushed)
+			}()
+			defer func() {
+				a.Stop()
+				<-flushed
+			}()
+			select {
+			case <-flushed:
+				t.Fatal("a full socket discarded the batch")
+			case <-time.After(pollMillis * 2 * time.Millisecond):
+			}
+
+			if shutdown {
+				a.Stop()
+			} else {
+				for range fillers {
+					read(0)
+				}
+			}
+			select {
+			case <-flushed:
+			case <-time.After(time.Second):
+				t.Fatal("batch did not unblock")
+			}
+			wantDropped := uint64(0)
+			if shutdown {
+				wantDropped = 2
+			} else {
+				read(1)
+				read(2)
+			}
+			if dropped, errs := a.SendStats(); dropped != wantDropped || errs != 0 {
+				t.Fatalf("SendStats = (%d, %d), want (%d, 0)", dropped, errs, wantDropped)
+			}
+		})
 	}
 }
 

@@ -139,14 +139,14 @@ function generateCity(seed) {
       for (let r = oy; r < oy + 8; r++) for (let c = ox; c < ox + 8; c++) cells[at(c, r)] = 8;
       cells[at(ox, oy)] = 9;
     }
-  for (const line of [50, 150, 250, 350]) for (const vertical of [true, false]) {
-    const phase = rng.below(8);
-    for (let i = 0; i < GRID; i++) {
-      const c = vertical ? line : i, r = vertical ? i : line;
-      cells[at(c, r)] = (i + phase) % 8 === 0 ? 5 : 4;
-    }
+  for (const line of [50, 150, 250, 350]) for (let i = 0; i < GRID; i++) {
+    cells[at(line, i)] |= 4;
+    cells[at(i, line)] |= 4;
   }
-  for (const c of [50, 150, 250, 350]) for (const r of [50, 150, 250, 350]) cells[at(c, r)] = 4;
+  for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 4; dx++) {
+    const r = dy * 100 + 11;
+    for (let c = dx * 100 + 51; c <= dx * 100 + 93; c++) cells[at(c, r)] |= 4;
+  }
 
   return { cells, ...placeLandmarks(cells), free: 3, hot: 1 };
 }
@@ -374,7 +374,6 @@ const ents = new Map();
 const profile = { caps: 0, unlocked: 3, owned: 0, equipped: 0, got: false };
 const hotspot = { x: WORLD / 2, y: WORLD / 2, r: 200, has: false, tick: 0 };
 let density = new Uint8Array(256);
-let online = 0;
 const keys = new Set();
 let dir = [0, 0];
 let moveSeq = 0, useSeq = 0, layerSeq = 0;
@@ -618,9 +617,7 @@ function handle(op, r) {
     }
     case S.HEATMAP: {
       r.u32();
-      online = 0;
-      for (let i = 0; i < 256; i++) { density[i] = r.u8(); online += density[i]; }
-      $('#online').textContent = fmt(online);
+      for (let i = 0; i < 256; i++) density[i] = r.u8();
       break;
     }
   }
@@ -857,7 +854,7 @@ function localEmote(v, ms) {
   me.emoteUntil = performance.now() + ms;
 }
 function sendChat(text) {
-  text = String(text).replace(/[\x00-\x1f\x7f]/g, '').trim();
+  text = String(text).replace(/[\x00-\x1f\x7f-\x9f]/g, '').trim();
   if (!text || !me.id) return;
   send(new Writer(C.CHAT).str(text, 120).bytes());
 }
@@ -870,7 +867,7 @@ const PRY_STAGE = 90, PRY_WINDOW = 8;
 const dump = {
   open: false, id: 0, seed: 0, practice: false, waiting: false, done: false, pending: false,
   start: 0, stage: 0, presses: [], targets: [0, 0, 0], lastPress: -1, pendingAt: 0,
-  flashUntil: 0, flashGood: true, result: '',
+  flashUntil: 0, flashGood: true, result: '', closeTimer: 0,
 };
 function pryTargets(seed) {
   const rng = new SplitMix64(seed >>> 0);
@@ -887,28 +884,22 @@ function startDumpster(id) {
   send(new Writer(C.DUMPSTER_START).u8(id).bytes());
   $('#dump-sub').textContent = 'Rattling the lid…';
   $('#dumpster').classList.remove('hidden');
+  $('#dump-practice').classList.remove('hidden');
   drawStages();
   sfx.clank();
 }
 function armWheel(seed, practice) {
-  dump.seed = seed >>> 0;
-  dump.waiting = false;
-  dump.practice = practice;
-  dump.start = performance.now();
-  dump.stage = 0;
-  dump.presses = [];
-  dump.lastPress = -1;
-  dump.targets = pryTargets(dump.seed);
+  clearTimeout(dump.closeTimer);
+  Object.assign(dump, {
+    seed: seed >>> 0, waiting: false, practice, done: false,
+    start: performance.now(), stage: 0, presses: [], lastPress: -1,
+    targets: pryTargets(seed), result: '', flashUntil: 0,
+  });
+  $('#dump-practice').classList.add('hidden');
+  $('#dump-sub').textContent = practice ? 'Practice pry - no caps at stake' : 'Lid-prying wheel armed';
+  drawStages();
 }
-function adoptSeed(seed) {
-  if (dump.done) return;
-  armWheel(seed, false);
-  $('#dump-sub').textContent = 'Lid-prying wheel armed';
-}
-function startPractice() {
-  armWheel(hash2(dump.id, Date.now() & 0xffff, 7), true);
-  $('#dump-sub').textContent = 'Practice pry - no caps at stake';
-}
+
 const dumpTick = () => Math.floor(((performance.now() - dump.start) / 1000) * 60);
 function dumpPress() {
   if (!dump.open || dump.waiting || dump.done || dump.pending) return;
@@ -944,7 +935,7 @@ function dumpFail() {
   $('#dump-sub').textContent = 'The watchdog woke up…';
   sfx.bark();
   if (!dump.practice) sendFinish();
-  setTimeout(() => { if (dump.open) closeDumpster(); }, 1700);
+  dump.closeTimer = setTimeout(closeDumpster, 1700);
 }
 function dumpSend() {
   // Three hits. Practice never talks to the server; a real attempt waits for
@@ -956,7 +947,7 @@ function dumpSend() {
     $('#dump-sub').textContent = 'Lid popped! (practice)';
     sfx.win();
     burst(me.rx, me.ry - 10, '#ffc94a', 30);
-    setTimeout(() => { if (dump.open) closeDumpster(); }, 1500);
+    dump.closeTimer = setTimeout(closeDumpster, 1500);
     return;
   }
   dump.pending = true;
@@ -965,33 +956,34 @@ function dumpSend() {
   $('#dump-sub').textContent = 'Prying the lid…';
 }
 function closeDumpster() {
+  clearTimeout(dump.closeTimer);
   dump.open = false;
   dump.pending = false;
   $('#dumpster').classList.add('hidden');
 }
 function onDumpsterRes(kind, id, val, hat) {
   if (kind === 0) {
-    if (dump.open && dump.waiting) adoptSeed(val);
+    if (dump.open && id === dump.id && (dump.waiting || dump.practice)) armWheel(val, false);
     return;
   }
   if (kind === 1) {
-    if (dump.open && dump.pending) {
+    if (dump.open && id === dump.id && dump.pending) {
       dump.pending = false;
       dump.done = true;
       dump.result = 'win';
       $('#dump-sub').textContent = 'Lid popped!';
       burst(me.rx, me.ry - 10, '#ffc94a', 30);
-      setTimeout(() => { if (dump.open) closeDumpster(); }, 1500);
+      dump.closeTimer = setTimeout(closeDumpster, 1500);
     }
     toast(`Gold Dumpster: <b>+${fmt(val)} Caps</b>${hat ? ` and a <b>${HATS[hat] ? HATS[hat].name : 'hat'}</b>!` : ''}`, 'legendary');
     if (hat === 7) sfx.gong(); else sfx.win();
   } else if (kind === 2) {
-    if (dump.open && dump.pending) {
+    if (dump.open && id === dump.id && dump.pending) {
       dump.pending = false;
       dump.done = true;
       dump.result = 'fail';
       $('#dump-sub').textContent = 'The watchdog caught you';
-      setTimeout(() => { if (dump.open) closeDumpster(); }, 1200);
+      dump.closeTimer = setTimeout(closeDumpster, 1200);
     }
     toast('The watchdog caught you - no caps.', 'bad');
     sfx.bark();
@@ -1069,6 +1061,9 @@ function drawDumpsterWheel(now) {
   if (dump.result === 'fail') { g.fillStyle = '#ff8f7a'; g.font = `900 30px ${FONT}`; g.fillText('BUSTED', cx, cy - 70); }
 }
 $('#dump-wheel').addEventListener('pointerdown', (e) => { e.preventDefault(); initAudio(); dumpPress(); });
+$('#dump-practice').addEventListener('click', () => {
+  if (dump.open && dump.waiting) armWheel(hash2(dump.id, Date.now() & 0xffff, 7), true);
+});
 $('#dump-abort').addEventListener('click', closeDumpster);
 
 // ---------------------------------------------------------------- shop UI
@@ -1866,7 +1861,8 @@ function nameWidth(g, name) {
   return w;
 }
 function drawActorLabel(a, isMe) {
-  const x = sx(a.rx), y = sy(a.ry) - 64 * cam.zoom;
+  const x = sx(a.rx);
+  let y = sy(a.ry) - 64 * cam.zoom;
   if (x < -80 || x > W + 80 || y < -60 || y > H + 40) return;
   const now = performance.now();
   ctx.save();
@@ -2111,8 +2107,7 @@ function tick(now) {
     if (text !== mmHot) { mmHot = text; $('#mm-hot').textContent = text; }
   }
   if (dump.open) {
-    if (dump.waiting && now - dump.start > 700) startPractice();
-    else if (!dump.waiting && !dump.done && !dump.pending && (dumpTick() > 300 || dumpTick() > dump.targets[dump.stage] + PRY_WINDOW)) dumpFail();
+    if (!dump.waiting && !dump.done && !dump.pending && (dumpTick() > 300 || dumpTick() > dump.targets[dump.stage] + PRY_WINDOW)) dumpFail();
     else if (dump.pending && now - dump.pendingAt > 2500) closeDumpster();
     drawDumpsterWheel(now);
   }
@@ -2137,7 +2132,30 @@ function render(now, t) {
     }
   }
   if (hotspot.has && inView(hotspot.x, hotspot.y, 220)) items.push({ y: hotspot.y, kind: 'truck' });
-  for (const e of ents.values()) if (entVisible(e) && inView(e.rx, e.ry, 160)) items.push({ y: e.ry, kind: 'ent', o: e });
+  const actors = [];
+  for (const e of ents.values()) {
+    if (!entVisible(e) || !inView(e.rx, e.ry, 160)) continue;
+    const dx = e.rx - me.rx, dy = e.ry - me.ry;
+    actors.push({ y: e.ry, kind: 'ent', o: e, d2: dx * dx + dy * dy });
+  }
+  const fullActorLimit = 80;
+  if (actors.length > fullActorLimit) {
+    actors.sort((a, b) => a.d2 - b.d2);
+    for (const sameLayer of [false, true]) {
+      ctx.fillStyle = sameLayer ? '#ffbc82' : 'rgba(255,188,130,.45)';
+      ctx.beginPath();
+      for (let i = fullActorLimit; i < actors.length; i++) {
+        const e = actors[i].o;
+        if ((e.layer === me.layer) !== sameLayer) continue;
+        const x = sx(e.rx), y = sy(e.ry);
+        ctx.moveTo(x + 3, y);
+        ctx.arc(x, y, 3, 0, TAU);
+      }
+      ctx.fill();
+    }
+    actors.length = fullActorLimit;
+  }
+  items.push(...actors);
   items.push({ y: me.ry, kind: 'me' });
   items.sort((a, b) => a.y - b.y);
   for (const it of items) {
@@ -2145,12 +2163,13 @@ function render(now, t) {
     else if (it.kind === 'dumpster') drawDumpster(it.o, it.i, t);
     else if (it.kind === 'truck') drawTruck(t);
     else if (it.kind === 'ent') drawActor(it.o, false, t);
+
     else drawActor(me, true, t);
   }
   drawSplats(now);
   drawParts();
 
-  for (const e of ents.values()) if (entVisible(e)) drawActorLabel(e, false);
+  for (const { o } of actors) drawActorLabel(o, false);
   drawActorLabel(me, true);
   drawFloats(now);
   drawHotArrow(t);
