@@ -94,3 +94,7 @@ TIDE_SERVER=127.0.0.1:7000 ./target/release/tide-bridge \
 
 Open <http://127.0.0.1:8090>. The server is Linux-only (`recvmmsg`/`sendmmsg`); on
 macOS, run it inside a Linux container or VM (for example Docker).
+
+## Benchmarks
+
+See [BENCHMARKS.md](./BENCHMARKS.md) for local `tide-bot --mode ramp`/`hold` numbers, `pprof` findings, and tuning progression.
