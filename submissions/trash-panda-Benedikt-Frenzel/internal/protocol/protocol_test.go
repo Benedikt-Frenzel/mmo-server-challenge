@@ -471,6 +471,7 @@ func TestDataDecodeReusesScratch(t *testing.T) {
 func TestDecodeDataForgedNRel(t *testing.T) {
 	d, at := AppendDataHeader(nil, 1, 1, 1, 1, 0, 1)
 	SetNRel(d, at, 65535)
+	d = append(d, make([]byte, DGramMax-len(d))...)
 	var err error
 	if got := testing.AllocsPerRun(100, func() {
 		sinkData, err = DecodeData(d, nil)
