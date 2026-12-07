@@ -100,8 +100,8 @@ func TestHotspotAtParity(t *testing.T) {
 		{city, 42, 1, 0x40b9eddcc41f037d, 0x40b31ae1dd48f2c0},
 		{city, 42, 2, 0x40b3644033d6b1b6, 0x40bcd4aa90828ca1},
 		{city, 12345, 0, 0x409a86de39f44877, 0x40a24eb30be96cac},
-		{city, 12345, 1, 0x40a7c1c349996b22, 0x40b3a1de71d07d36},
-		{city, 12345, 2, 0x408de286c6faf8a0, 0x40b32038660fadde},
+		{city, 12345, 1, 0x40ae65083e12d3dc, 0x40b126b28237b73b},
+		{city, 12345, 2, 0x40b471ae35590d62, 0x40bba1376e137e1a},
 
 		// snap_hotspot fallback: 1000 draws all miss, the nearest hot cell wins.
 		{snap, 0, 0, 0x40b37b8000000000, 0x40b37b8000000000},
@@ -216,8 +216,8 @@ func TestGenerateValidates(t *testing.T) {
 				}
 			}
 		}
-		if share := float64(roof) / float64(Grid*Grid); share < 0.10 || share > 0.12 {
-			t.Errorf("seed %d: %.2f%% rooftop, want 10-12%%", seed, 100*share)
+		if share := float64(roof) / float64(Grid*Grid); share < 0.02 || share > 0.03 {
+			t.Errorf("seed %d: %.2f%% rooftop, want 2-3%%", seed, 100*share)
 		}
 	}
 }
@@ -259,6 +259,63 @@ func TestGenerateWindowsHaveLayer0(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestHotspotCellsStayOpen guards the M4 hotspot fix: a 60 s jump must land
+// where a crowd can spread, not in a pocket walled in by hedge and buildings.
+func TestHotspotCellsStayOpen(t *testing.T) {
+	m := Generate(42)
+	const radius = 300.0
+	const reach = int(radius / CellSize)
+	standable := func(c, r int) float64 {
+		cx := (float64(c) + 0.5) * CellSize
+		cy := (float64(r) + 0.5) * CellSize
+		total, open := 0, 0
+		for rr := max(r-reach, 0); rr <= min(r+reach, Grid-1); rr++ {
+			for cc := max(c-reach, 0); cc <= min(c+reach, Grid-1); cc++ {
+				dx := (float64(cc)+0.5)*CellSize - cx
+				dy := (float64(rr)+0.5)*CellSize - cy
+				if dx*dx+dy*dy > radius*radius {
+					continue
+				}
+				total++
+				if m.Mask(cc, rr)&1 != 0 {
+					open++
+				}
+			}
+		}
+		return float64(open) / float64(total)
+	}
+
+	tight, hot := 0, 0
+	for r := 0; r < Grid; r++ {
+		for c := 0; c < Grid; c++ {
+			if m.Mask(c, r)&m.Hot == 0 {
+				continue
+			}
+			hot++
+			if standable(c, r) < 0.85 {
+				tight++
+			}
+		}
+	}
+	if share := float64(tight) / float64(hot); share > 0.10 {
+		t.Errorf("%.2f%% of hotspot cells have <85%% standable Layer 0 within %.0f units, want <= 10%%", 100*share, radius)
+	}
+
+	// The worst first-200 seed-42 period must still leave a crowd room.
+	p := m.NewHotspotPath(42)
+	worst, worstK := 1.0, 0
+	for k := 0; k < 200; k++ {
+		x, y := p.At()
+		if s := standable(cellOfF64(float64(x)), cellOfF64(float64(y))); s < worst {
+			worst, worstK = s, k
+		}
+		p.Advance()
+	}
+	if worst < 0.80 {
+		t.Errorf("seed 42 period %d: %.0f%% standable Layer 0 within %.0f units, want >= 80%%", worstK, 100*worst, radius)
 	}
 }
 

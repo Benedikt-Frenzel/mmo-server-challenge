@@ -126,17 +126,13 @@ function generateCity(seed) {
 
   for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 4; dx++) {
     const ox = dx * 100 + 8 + rng.below(5), oy = dy * 100 + 8 + rng.below(5);
-    for (let r = oy; r < oy + 30; r++) for (let c = ox; c < ox + 30; c++) {
-      let v = 2;
-      if (r === oy || r === oy + 29 || c === ox || c === ox + 29) v = 3;
-      else if ((r - oy) % 10 === 5 || (c - ox) % 10 === 5) v = 3;
-      cells[at(c, r)] = v;
-    }
+    for (let r = oy; r < oy + 30; r++) for (let c = ox; c < ox + 30; c++) cells[at(c, r)] = 3;
+    for (let r = oy + 13; r <= oy + 15; r++) for (let c = ox + 13; c <= ox + 15; c++) cells[at(c, r)] = 2;
   }
   for (let dy = 0; dy < 4; dy++) for (let dx = 0; dx < 4; dx++)
     for (const baseY of [8, 20, 56, 68]) for (const baseX of [55, 65, 75, 85]) {
       const ox = dx * 100 + baseX, oy = dy * 100 + baseY;
-      for (let r = oy; r < oy + 8; r++) for (let c = ox; c < ox + 8; c++) cells[at(c, r)] = 8;
+      for (let r = oy; r < oy + 4; r++) for (let c = ox; c < ox + 4; c++) cells[at(c, r)] = 8;
       cells[at(ox, oy)] = 9;
     }
   for (const line of [50, 150, 250, 350]) for (let i = 0; i < GRID; i++) {

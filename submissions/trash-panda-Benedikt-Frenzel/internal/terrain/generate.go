@@ -2,8 +2,8 @@ package terrain
 
 // Generate builds the 400x400 four-layer city map for `seed`:
 //
-//	Layer 0 (Street, free): roads, plazas and park entryways.
-//	Layer 1 (Hedge, free): park hedges, dense inside and walkable at the rim.
+//	Layer 0 (Street, free): roads, plazas and park grounds.
+//	Layer 1 (Hedge, free): park hedges, walkable above the park's street ground.
 //	Layer 2 (Sewer, locked): tunnels on a lattice under the streets, entered
 //	                         through manholes (mask 5 = 0+2) in every district.
 //	Layer 3 (Rooftop, locked): building roofs reached by launch ramps
@@ -19,37 +19,37 @@ func Generate(seed uint64) *Map {
 		cells[i] = 1
 	}
 
-	// Parks in the north-west of every district: 30x30, hedge rim, dense core
-	// crossed by paths every ten cells so every 10x10 window keeps Layer 0 ground.
+	// Parks in the north-west of every district: 30x30 of street-level hedge
+	// (mask 3), so the hotspot crowd can spread through the park on Layer 0
+	// while Layer 1 stays walkable above it. One 3x3 dense clump per park
+	// keeps Layer 1-only cover beside the open ground.
 	for dy := 0; dy < 4; dy++ {
 		for dx := 0; dx < 4; dx++ {
 			ox := dx*100 + 8 + int(rng.Below(5))
 			oy := dy*100 + 8 + int(rng.Below(5))
 			for r := oy; r < oy+30; r++ {
 				for c := ox; c < ox+30; c++ {
-					switch {
-					case r == oy || r == oy+29 || c == ox || c == ox+29:
-						cells[r*Grid+c] = 3
-					case (r-oy)%10 == 5 || (c-ox)%10 == 5:
-						cells[r*Grid+c] = 3
-					default:
-						cells[r*Grid+c] = 2
-					}
+					cells[r*Grid+c] = 3
+				}
+			}
+			for r := oy + 13; r <= oy+15; r++ {
+				for c := ox + 13; c <= ox+15; c++ {
+					cells[r*Grid+c] = 2
 				}
 			}
 		}
 	}
 
-	// Sixteen 8x8 rooftop buildings per district (~10% of the map), each with
-	// one launch ramp. Two-cell streets between them keep Layer 0 open.
+	// Sixteen 4x4 rooftop buildings per district (~2.5% of the map), each with
+	// one launch ramp. Wide streets between them keep the hotspot crowd open.
 	for dy := 0; dy < 4; dy++ {
 		for dx := 0; dx < 4; dx++ {
 			for _, baseY := range [4]int{8, 20, 56, 68} {
 				for _, baseX := range [4]int{55, 65, 75, 85} {
 					ox := dx*100 + baseX
 					oy := dy*100 + baseY
-					for r := oy; r < oy+8; r++ {
-						for c := ox; c < ox+8; c++ {
+					for r := oy; r < oy+4; r++ {
+						for c := ox; c < ox+4; c++ {
 							cells[r*Grid+c] = 8
 						}
 					}
