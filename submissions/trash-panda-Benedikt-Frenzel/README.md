@@ -1,0 +1,99 @@
+# Trash Panda Tycoon
+
+A raccoon scavenging MMO for the [MMO Server Challenge](../../README.md): one shared
+10,000 × 10,000 city at 20 ticks a second, no shards, no instances. Chase the moving
+**Pizza Truck** hotspot, rummage through trash, pry open Gold Dumpsters, unlock the
+Sewer and Rooftop layers, buy ridiculous hats from the Trash King, and splat or
+screech at the pandas next to you.
+
+Written in Go, self-contained in this folder (`go.mod`, `cmd/`, `internal/`, `web/`,
+`terrain.txt`), with a vanilla JS canvas client that needs no bundler.
+
+## Quick start
+
+```bash
+sudo ./install.sh        # once, as root: pinned Go toolchain -> /usr/local/go
+./build.sh               # non-root: builds ./trash-panda
+PORT=7000 HOTSPOT_SEED=42 ./run.sh
+```
+
+`run.sh` runs in the foreground and `exec`s the server, so Ctrl-C or SIGTERM stops
+the Go process directly. Environment knobs:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORT` | `7000` | Base UDP port; the server binds `PORT..PORT+15` |
+| `HOTSPOT_SEED` | `42` | Seed for the Pizza Truck path (must match the bots' `--seed`) |
+| `GOGC` | `400` | GC target percentage |
+| `GOMEMLIMIT` | `12GiB` | Soft heap limit for the 16 GiB scoring box |
+
+On a real box, run `sudo ./ops/tune-linux.sh` first and then `sudo ./setup.sh` for
+the extra socket-buffer and backlog tuning.
+
+## Controls
+
+**Desktop:** `WASD` / arrows to roam · `Space` to scavenge · `E` to interact
+(dumpsters, manholes, ramps, Trash King shops) · `Q` to throw a splat · `R` to
+screech · `1`–`4` to switch layer · `Enter` to chat · `M` mute · `H` help ·
+mouse wheel to zoom.
+
+**Touch:** thumbstick to move, and the Scavenge / Interact / Splat / Screech
+buttons plus the layer bar.
+
+## Architecture: five deep modules
+
+| Module | Hides | Seam |
+|---|---|---|
+| `internal/transport` | 16 UDP sockets, cookie handshake, reliable lane, `recvmmsg`/`sendmmsg` | `Start`, `DrainInbound`, `SendTickBatch` |
+| `internal/engine` | The 20 Hz single-writer simulation, SoA player state, spatial grid, AOI fan-out | `StepTick(now)` / `Run(ctx)` |
+| `internal/game` | Trash Panda rules: economy, shops, dumpster minigame, splats, chat, heatmap | `OnPlayerJoin`, `OnUseReward`, `HandleExtension`, `OnTick` |
+| `internal/terrain` | 400 × 400 four-layer map, exact `f32` sliding movement, hotspot path | `Load`, `Step`, `Allows`, `HotspotAt` |
+| `internal/protocol` | Core and extension frame codecs, UDP datagram framing | `DecodeFrame`, zero-alloc `Append*` |
+
+`cmd/trash-panda` is the only place that wires them together; each module is
+testable on its own (the transport even has an in-memory adapter).
+
+## Why it's fast
+
+- **Zero allocations in the tick loop.** Players live in preallocated
+  struct-of-arrays slices; scratch buffers for visible IDs, `STATE`, `LEAVE` and
+  `INFO` are per worker and reused forever. `BenchmarkEngineTick` asserts
+  `0 allocs/op`.
+- **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded
+  once per tick, then worker goroutines merge-diff sorted visible-ID lists:
+  `INFO` before the first `STATE`, `LEAVE` past 155 units.
+- **Counting-sort spatial grid.** 400 × 400 cells, rebuilt each tick in O(players),
+  so AOI queries touch only neighbouring cells. Near players get 20 Hz, far ones
+  5 Hz, staggered by `(tick + id) % 4`.
+- **Batched syscalls.** `recvmmsg` in, `sendmmsg` out, one send batch per worker per
+  socket, `MSG_DONTWAIT`-style non-blocking sockets, and `IP_MTU_DISCOVER=DO` to skip
+  IP-id hashing.
+- **Static and small.** `CGO_ENABLED=0`, `-ldflags="-s -w"`, and `GOGC=400` /
+  `GOMEMLIMIT=12GiB` so the GC trades a little memory for steady 50 ms ticks.
+
+## Run it locally with the challenge tools
+
+From the repository root (needs Rust for the bots):
+
+```bash
+cargo build --release -p tide-bot -p tide-bridge
+
+# terminal 1: the server
+cd submissions/trash-panda-Benedikt-Frenzel && ./build.sh && PORT=7000 HOTSPOT_SEED=42 ./run.sh
+
+# terminal 2: conformance check (200 bots, 120 s)
+./target/release/tide-bot --port 7000 --seed 42 --transport udp \
+  --terrain submissions/trash-panda-Benedikt-Frenzel/terrain.txt --mode check
+
+# terminal 3: play it in a browser
+TIDE_SERVER=127.0.0.1:7000 ./target/release/tide-bridge \
+  --listen 127.0.0.1:8090 \
+  --web submissions/trash-panda-Benedikt-Frenzel/web
+```
+
+Open <http://127.0.0.1:8090>. Use `--port 7100` instead on macOS (AirPlay owns 7000).
+
+## Benchmarks
+
+Ramp/hold numbers, tick jitter and profile notes live in
+[BENCHMARKS.md](./BENCHMARKS.md).

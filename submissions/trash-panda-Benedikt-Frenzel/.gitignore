@@ -1,0 +1,12 @@
+# Built binaries
+/trash-panda
+/gen-terrain
+
+# Profiles and test output
+*.prof
+*.out
+*.test
+
+# Temporary files
+*.tmp
+*.log
