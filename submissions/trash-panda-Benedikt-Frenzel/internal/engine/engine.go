@@ -299,7 +299,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		if d > worst {
 			worst = d
 		}
-		if d > 50*time.Millisecond {
+		if d > period {
 			late++
 		}
 		if now := time.Now(); now.Sub(report) >= 5*time.Second {

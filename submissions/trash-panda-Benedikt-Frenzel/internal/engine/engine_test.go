@@ -351,14 +351,45 @@ func TestRunStopsOnContext(t *testing.T) {
 	}
 }
 
-// TestRunStopsMidRun cancels while Run waits on the tick timer: it must return
-// promptly and stop ticking (a leaked timer would fire without an owner).
+// tickSignalRules counts OnTick calls and signals the second one, so a test
+// sees Run actually ticking without reading e.tick while Run owns it.
+type tickSignalRules struct {
+	ticks int
+	two   chan struct{}
+}
+
+func (r *tickSignalRules) OnPlayerJoin(ctx TickContext, p *PlayerExt) {}
+
+func (r *tickSignalRules) OnUseReward(ctx TickContext, p *PlayerExt, outcome uint16, reward uint64) {}
+
+func (r *tickSignalRules) HandleExtension(ctx TickContext, p *PlayerExt, opcode uint8, payload []byte) {
+}
+
+func (r *tickSignalRules) OnTick(ctx TickContext) {
+	r.ticks++
+	if r.ticks == 2 {
+		r.two <- struct{}{}
+	}
+}
+
+// TestRunStopsMidRun ticks fast (100 Hz) until the second OnTick, then
+// cancels: Run must have ticked at least twice, return promptly, and stop
+// ticking (a leaked timer would fire without an owner).
 func TestRunStopsMidRun(t *testing.T) {
-	h := newHarness(t)
+	m := terrain.Generate(1)
+	a := transport.NewInMemoryAdapter(1)
+	rules := &tickSignalRules{two: make(chan struct{}, 1)}
+	e := New(Config{MaxPlayers: 32, Workers: 1, HotspotSeed: 42, TickRate: 100}, m, a, rules)
+	a.Tick(time.Unix(1_000_000, 0))
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- h.e.Run(ctx) }()
-	time.Sleep(20 * time.Millisecond)
+	go func() { done <- e.Run(ctx) }()
+	select {
+	case <-rules.two:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run never reached its second tick")
+	}
 	cancel()
 	select {
 	case err := <-done:
@@ -368,9 +399,12 @@ func TestRunStopsMidRun(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Run did not return after cancel")
 	}
-	ticks := h.e.Tick()
-	time.Sleep(3 * 50 * time.Millisecond)
-	if h.e.Tick() != ticks {
+	if rules.ticks < 2 {
+		t.Fatalf("ticks = %d, want >= 2", rules.ticks)
+	}
+	ticks := e.Tick()
+	time.Sleep(30 * time.Millisecond) // 3 ticks at 100 Hz
+	if e.Tick() != ticks {
 		t.Fatal("engine kept ticking after Run returned")
 	}
 }
