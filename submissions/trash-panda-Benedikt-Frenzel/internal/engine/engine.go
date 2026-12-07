@@ -105,6 +105,13 @@ type ExtHost interface {
 	BroadcastAll(frame []byte)
 }
 
+// pendingBroadcast is one queued ExtHost.Broadcast. The frame bytes live in
+// Engine.bcastArena because the game reuses its own frame scratch.
+type pendingBroadcast struct {
+	x, y, radius float32
+	off, n       int
+}
+
 // PlayerExt is a view of one player handed to Rules for a single call. Fields
 // a call may change (UnlockedLayerMask, Hat, Emote, Caps) are copied back.
 type PlayerExt struct {
@@ -176,6 +183,10 @@ type Engine struct {
 	recs []byte
 	// extScratch is the per-tick joined-player view handed to Rules.OnTick.
 	extScratch []PlayerExt
+	// bcasts are this tick's queued broadcasts, flushed over the grid; their
+	// frame bytes live in bcastArena.
+	bcasts     []pendingBroadcast
+	bcastArena []byte
 
 	inBuf []transport.InboundEvent
 
@@ -310,6 +321,7 @@ func (e *Engine) StepTick(now time.Time) {
 		e.jumpHotspot(k)
 	}
 	e.grid.build(e)
+	e.flushBroadcasts()
 	if e.rules != nil {
 		e.tickRules()
 	}
@@ -329,18 +341,7 @@ func (e *Engine) tickRules() {
 	ctx.Players = ps
 	e.rules.OnTick(ctx)
 	for i := range ps {
-		e.commitExt(&ps[i])
-	}
-}
-
-// commitExt writes the fields OnTick may change back into the SoA state.
-func (e *Engine) commitExt(p *PlayerExt) {
-	s := int32(p.Slot)
-	e.unlocked[s] = p.UnlockedLayerMask
-	e.caps[s] = p.Caps
-	if p.Hat&7 != e.hat[s] || p.Emote&7 != e.emote[s] {
-		e.hat[s], e.emote[s] = p.Hat&7, p.Emote&7
-		e.flags[s] = protocol.PackFlags(e.layer[s], e.hat[s], e.emote[s])
+		e.applyExt(int32(ps[i].Slot), &ps[i])
 	}
 }
 
@@ -466,12 +467,15 @@ func (e *Engine) playerExt(slot int32) PlayerExt {
 	}
 }
 
+// applyExt writes a PlayerExt back into the SoA state, repacking flags only
+// when the hat or emote changed.
 func (e *Engine) applyExt(slot int32, p *PlayerExt) {
 	e.unlocked[slot] = p.UnlockedLayerMask
-	e.hat[slot] = p.Hat & 7
-	e.emote[slot] = p.Emote & 7
 	e.caps[slot] = p.Caps
-	e.flags[slot] = protocol.PackFlags(e.layer[slot], e.hat[slot], e.emote[slot])
+	if p.Hat&7 != e.hat[slot] || p.Emote&7 != e.emote[slot] {
+		e.hat[slot], e.emote[slot] = p.Hat&7, p.Emote&7
+		e.flags[slot] = protocol.PackFlags(e.layer[slot], e.hat[slot], e.emote[slot])
+	}
 }
 
 // ---------------------------------------------------------------- input
@@ -582,13 +586,59 @@ func (e *Engine) Send(slot int, frame []byte) {
 }
 
 // Broadcast queues an extension frame for every joined player within radius of
-// (x, y) (ExtHost).
+// (x, y) (ExtHost). The frame is copied: the caller reuses its scratch.
 func (e *Engine) Broadcast(x, y, radius float32, frame []byte) {
+	off := len(e.bcastArena)
+	e.bcastArena = append(e.bcastArena, frame...)
+	e.bcasts = append(e.bcasts, pendingBroadcast{x: x, y: y, radius: radius, off: off, n: len(frame)})
+}
+
+// flushBroadcasts delivers this tick's queued broadcasts. It runs after the
+// grid rebuild, so each one only visits the cells its radius can reach.
+func (e *Engine) flushBroadcasts() {
+	for i := range e.bcasts {
+		b := &e.bcasts[i]
+		e.broadcastNear(b.x, b.y, b.radius, e.bcastArena[b.off:b.off+b.n])
+	}
+	e.bcasts = e.bcasts[:0]
+	e.bcastArena = e.bcastArena[:0]
+}
+
+// broadcastNear queues frame for every player within radius of (x, y), scanning
+// the grid cells that overlap the radius box like fanPlayer does.
+func (e *Engine) broadcastNear(x, y, radius float32, frame []byte) {
 	r2 := radius * radius
-	for _, s := range e.active {
-		dx, dy := e.x[s]-x, e.y[s]-y
-		if dx*dx+dy*dy <= r2 {
-			e.rel[s] = append(e.rel[s], frame...)
+	g := &e.grid
+	rowLo := cellAxis(y - radius)
+	rowHi := cellAxis(y + radius)
+	for gy := rowLo; gy <= rowHi; gy++ {
+		top := float32(gy) * terrain.CellSize
+		bot := top + terrain.CellSize
+		var ddy float32
+		if y < top {
+			ddy = top - y
+		} else if y > bot {
+			ddy = y - bot
+		}
+		if ddy > radius {
+			continue
+		}
+		wdt := float32(math.Sqrt(float64(r2-ddy*ddy))) + 0.01
+		x0 := cellAxis(x - wdt)
+		x1 := cellAxis(x + wdt)
+		row := gy * terrain.Grid
+		a := g.start[row+x0]
+		b := g.start[row+x1+1]
+		slots := g.slot[a:b]
+		pxs := g.px[a:b]
+		pys := g.py[a:b]
+		for k := range slots {
+			ddx := pxs[k] - x
+			dey := pys[k] - y
+			if ddx*ddx+dey*dey <= r2 {
+				s := int32(slots[k])
+				e.rel[s] = append(e.rel[s], frame...)
+			}
 		}
 	}
 }

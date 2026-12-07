@@ -890,23 +890,25 @@ func TestExtHost(t *testing.T) {
 	h.e.x[sc], h.e.y[sc] = 1151, 1000 // 151 units: outside
 
 	frame := protocol.AppendChatEvt(nil, h.e.id[sa], "hi")
-	h.e.Broadcast(1000, 1000, 150, frame)
-	if !bytes.Contains(h.e.rel[sa], frame) || !bytes.Contains(h.e.rel[sb], frame) {
-		t.Fatal("Broadcast missed a player within 150 units")
-	}
-	if bytes.Contains(h.e.rel[sc], frame) {
-		t.Fatal("Broadcast reached a player beyond 150 units")
-	}
 
-	h.e.BroadcastAll(frame)
-	if !bytes.Contains(h.e.rel[sc], frame) {
-		t.Fatal("BroadcastAll missed a joined player")
-	}
-
+	// Send and BroadcastAll hit the reliable lane immediately.
 	h.e.Send(int(sc), frame)
 	h.e.Send(int(h.e.nextSlot), frame) // not joined: dropped
+	h.e.BroadcastAll(frame)
 	if got := bytes.Count(h.e.rel[sc], frame); got != 2 {
-		t.Fatalf("player got the frame %d times, want 2 (BroadcastAll + Send)", got)
+		t.Fatalf("player got the frame %d times, want 2 (Send + BroadcastAll)", got)
+	}
+
+	// Broadcast is queued and delivered over the grid on the next tick.
+	h.e.Broadcast(1000, 1000, 150, frame)
+	fs := h.step()
+	for _, tc := range []struct {
+		c    *testClient
+		want int
+	}{{a, 1}, {b, 1}, {c, 0}} {
+		if got := countOp(framesFor(fs, tc.c.session), protocol.ExtChatEvt); got != tc.want {
+			t.Fatalf("session %d got %d broadcast frames, want %d", tc.c.session, got, tc.want)
+		}
 	}
 }
 

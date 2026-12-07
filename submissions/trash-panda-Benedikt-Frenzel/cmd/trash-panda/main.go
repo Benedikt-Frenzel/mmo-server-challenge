@@ -71,6 +71,9 @@ func parseConfig(args []string) (config, error) {
 	if *workers < 1 {
 		return config{}, fmt.Errorf("workers must be >= 1, got %d", *workers)
 	}
+	if *maxPlayers < 1 {
+		return config{}, fmt.Errorf("max-players must be >= 1, got %d", *maxPlayers)
+	}
 	return config{
 		port:        *port,
 		seed:        *seed,

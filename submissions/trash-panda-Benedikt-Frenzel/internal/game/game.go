@@ -28,9 +28,11 @@ const (
 	emoteCooldown    = 20  // 1 s
 	chatCooldown     = 40  // 2 s
 
-	// dumpsterWindow is the longest lid-prying attempt: 300 ticks at 60 Hz
-	// presses, i.e. 5 s, and also the prying emote's lifetime.
-	dumpsterWindow = 300
+	// dumpsterPressWindow is the client's press window: 300 ticks at 60 Hz
+	// (5 s). dumpsterServerTicks allows the same 5 s plus 1 s of network grace
+	// on the 20 Hz server clock.
+	dumpsterPressWindow = 300
+	dumpsterServerTicks = 120
 
 	// The 3-stage timing wheel: one stage per 90 ticks, a green zone of
 	// ±pryWindow around each target, derived from the attempt seed.
@@ -85,8 +87,12 @@ type Game struct {
 var _ engine.Rules = (*Game)(nil)
 
 // New builds the game rules over the static landmarks of m. maxPlayers must
-// match the engine's Config.MaxPlayers.
+// match the engine's Config.MaxPlayers; values below 1 fall back to the
+// engine's default.
 func New(m *terrain.Map, maxPlayers int) *Game {
+	if maxPlayers < 1 {
+		maxPlayers = 65536
+	}
 	return &Game{
 		m:          m,
 		ownedHat:   make([]uint8, maxPlayers),
@@ -226,8 +232,14 @@ func (g *Game) dumpsterStart(ctx engine.TickContext, p *engine.PlayerExt, payloa
 		return
 	}
 	id := int(payload[0])
-	if id >= len(g.m.Dumpsters) || g.dumpActive[p.Slot] || ctx.Tick < g.dumpReady[p.Slot] {
+	if id >= len(g.m.Dumpsters) || ctx.Tick < g.dumpReady[p.Slot] {
 		return
+	}
+	if g.dumpActive[p.Slot] {
+		if ctx.Tick-g.dumpStart[p.Slot] <= dumpsterServerTicks {
+			return
+		}
+		g.dumpActive[p.Slot] = false // abandoned attempt
 	}
 	d := &g.m.Dumpsters[id]
 	if d.Layer != p.Layer || !within(p.X, p.Y, d.X, d.Y, dumpsterRadius) {
@@ -239,7 +251,7 @@ func (g *Game) dumpsterStart(ctx engine.TickContext, p *engine.PlayerExt, payloa
 	g.dumpSeed[p.Slot] = seed
 	g.dumpStart[p.Slot] = ctx.Tick
 	g.dumpReady[p.Slot] = ctx.Tick + dumpsterCooldown
-	g.setEmote(ctx, p, 2, dumpsterWindow)
+	g.setEmote(ctx, p, 2, dumpsterServerTicks)
 	ctx.Host.Send(p.Slot, protocol.AppendDumpsterRes(g.frame[:0], 0, uint8(id), seed, 0))
 }
 
@@ -256,7 +268,7 @@ func (g *Game) dumpsterFinish(ctx engine.TickContext, p *engine.PlayerExt, paylo
 	}
 	id := int(payload[0])
 	n := int(binary.LittleEndian.Uint16(payload[1:]))
-	if len(payload) != 3+2*n || n > dumpsterWindow {
+	if len(payload) != 3+2*n || n > dumpsterPressWindow {
 		return
 	}
 	if !g.dumpActive[p.Slot] || int(g.dumpID[p.Slot]) != id {
@@ -268,7 +280,7 @@ func (g *Game) dumpsterFinish(ctx engine.TickContext, p *engine.PlayerExt, paylo
 		g.emoteUntil[p.Slot] = 0
 		ctx.Host.Send(p.Slot, protocol.AppendDumpsterRes(g.frame[:0], 2, uint8(id), 0, 0))
 	}
-	if ctx.Tick-g.dumpStart[p.Slot] > dumpsterWindow {
+	if ctx.Tick-g.dumpStart[p.Slot] > dumpsterServerTicks {
 		fail()
 		return
 	}
@@ -276,14 +288,14 @@ func (g *Game) dumpsterFinish(ctx engine.TickContext, p *engine.PlayerExt, paylo
 	prev := -1
 	for i := 0; i < n; i++ {
 		t := int(binary.LittleEndian.Uint16(presses[2*i:]))
-		if t > dumpsterWindow || t <= prev {
+		if t > dumpsterPressWindow || t <= prev {
 			fail()
 			return
 		}
 		prev = t
 	}
-	targets, caps, hatRoll := pryWheel(g.dumpSeed[p.Slot], p.Layer)
-	if n < pryStages {
+	targets, caps, hatRoll := pryWheel(g.dumpSeed[p.Slot], g.m.Dumpsters[id].Layer)
+	if n != pryStages {
 		fail()
 		return
 	}
@@ -294,16 +306,16 @@ func (g *Game) dumpsterFinish(ctx engine.TickContext, p *engine.PlayerExt, paylo
 			return
 		}
 	}
-	p.Caps += uint64(caps)
 	bonusHat := uint8(0)
 	if hatRoll {
 		if hat := lowestUnowned(g.ownedHat[p.Slot]); hat != 0 {
 			g.ownedHat[p.Slot] |= 1 << hat
 			bonusHat = hat
 		} else {
-			p.Caps += duplicateHatCaps
+			caps += duplicateHatCaps
 		}
 	}
+	p.Caps += uint64(caps)
 	g.setEmote(ctx, p, 5, dumpsterWinTick)
 	ctx.Host.Send(p.Slot, protocol.AppendDumpsterRes(g.frame[:0], 1, uint8(id), caps, bonusHat))
 	g.sendProfile(ctx, p)
@@ -336,7 +348,7 @@ func lowestUnowned(mask uint8) uint8 {
 // ---------------------------------------------------------------- social
 
 func (g *Game) splatThrow(ctx engine.TickContext, p *engine.PlayerExt, payload []byte) {
-	if len(payload) != 3 || payload[2] > 2 || ctx.Tick < g.splatReady[p.Slot] {
+	if len(payload) != 3 || payload[2] > 2 || (payload[0] == 0 && payload[1] == 0) || ctx.Tick < g.splatReady[p.Slot] {
 		return
 	}
 	g.splatReady[p.Slot] = ctx.Tick + splatCooldown
@@ -399,6 +411,12 @@ func BuildHeatmap(players []engine.PlayerExt, dst *[256]byte) {
 	for i := range players {
 		cx := int(players[i].X) / heatCellSize
 		cy := int(players[i].Y) / heatCellSize
+		if cx < 0 {
+			cx = 0
+		}
+		if cy < 0 {
+			cy = 0
+		}
 		if cx > heatCells-1 {
 			cx = heatCells - 1
 		}

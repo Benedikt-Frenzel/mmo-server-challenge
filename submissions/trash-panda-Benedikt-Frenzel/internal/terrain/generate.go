@@ -123,20 +123,28 @@ func (m *Map) PlaceLandmarks() {
 	add(sewer, 10, 2)
 	add(roof, 10, 3)
 
-	// One hideout in each of ten districts, on open Layer 0 ground.
-	for d := 0; d < 16 && len(m.Hideouts) < 10; d++ {
+	// Ten hideouts spread over the districts, on open Layer 0 ground that no
+	// Dumpster already occupies.
+	used := make(map[int]bool, len(m.Dumpsters))
+	for _, d := range m.Dumpsters {
+		used[cellOf(d.X, d.Y)] = true
+	}
+	for i := 0; i < 10; i++ {
+		d := i * 16 / 10
 		ox, oy := d%4*100, d/4*100
-		found := -1
-		for r := oy; r < oy+100 && found < 0; r++ {
-			for c := ox; c < ox+100; c++ {
-				if i := r*Grid + c; m.cells[i]&1 != 0 {
-					found = i
-					break
-				}
+		cell := -1
+		// Start at the district's interior and wrap around it, so hideouts do
+		// not hug the map edge.
+		for k := 0; k < 100*100 && cell < 0; k++ {
+			c := ox + (45+k)%100
+			r := oy + (45+k/100)%100
+			if idx := r*Grid + c; m.cells[idx]&1 != 0 && !used[idx] {
+				cell = idx
+				used[idx] = true
 			}
 		}
-		if found >= 0 {
-			m.Hideouts = append(m.Hideouts, landmark(found, 0))
+		if cell >= 0 {
+			m.Hideouts = append(m.Hideouts, landmark(cell, 0))
 		}
 	}
 }

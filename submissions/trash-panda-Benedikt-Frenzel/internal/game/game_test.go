@@ -366,7 +366,7 @@ func TestDumpsterFailuresAndCooldown(t *testing.T) {
 	_, _, seed2, _ := dumpRes(t, h.to(0)[len(h.to(0))-1])
 	targets2, _, _ := pryWheel(seed2, d.Layer)
 	late := protocol.AppendDumpsterFinish(nil, 1, targets2[:])
-	g.HandleExtension(ctxAt(h, 3+dumpsterCooldown+dumpsterWindow+1), &p, protocol.ExtDumpsterFinish, late[3:])
+	g.HandleExtension(ctxAt(h, 3+dumpsterCooldown+dumpsterServerTicks+1), &p, protocol.ExtDumpsterFinish, late[3:])
 	frames = h.to(0)
 	if kind, _, _, _ := dumpRes(t, frames[len(frames)-1]); kind != 2 {
 		t.Fatalf("late finish kind = %d, want 2", kind)
@@ -376,7 +376,7 @@ func TestDumpsterFailuresAndCooldown(t *testing.T) {
 func TestPryWheel(t *testing.T) {
 	for seed := uint32(0); seed < 2000; seed++ {
 		targets, caps, _ := pryWheel(seed, 0)
-		if !(targets[0] < targets[1] && targets[1] < targets[2] && targets[2] < dumpsterWindow) {
+		if !(targets[0] < targets[1] && targets[1] < targets[2] && targets[2] < dumpsterPressWindow) {
 			t.Fatalf("seed %d: targets %v not ordered inside the window", seed, targets)
 		}
 		if caps < 50 || caps > 150 {
@@ -622,5 +622,108 @@ func TestOnTickDoesNotAllocate(t *testing.T) {
 	})
 	if n != 0 {
 		t.Fatalf("OnTick allocates %v per call, want 0", n)
+	}
+}
+
+// hatAttempt finds a deterministic attempt whose reward roll is a hat drop.
+func hatAttempt(t *testing.T, m *terrain.Map, dumpsterID int, playerID uint32) (tick uint32, targets [pryStages]uint16) {
+	t.Helper()
+	for tick = 0; tick < 100000; tick++ {
+		var hat bool
+		targets, _, hat = pryWheel(dumpsterSeed(tick, playerID, uint8(dumpsterID)), m.Dumpsters[dumpsterID].Layer)
+		if hat {
+			return tick, targets
+		}
+	}
+	t.Fatal("no hat-drop attempt found")
+	return 0, targets
+}
+
+func TestHatDropDeterministic(t *testing.T) {
+	g, m, h := newGame(t)
+	d := m.Dumpsters[0]
+	tick, targets := hatAttempt(t, m, 0, 1)
+	p := engine.PlayerExt{Slot: 0, ID: 1, Layer: d.Layer, X: d.X, Y: d.Y}
+	g.OnPlayerJoin(ctxAt(h, 0), &p)
+
+	g.HandleExtension(ctxAt(h, tick), &p, protocol.ExtDumpsterStart, []byte{0})
+	finish := protocol.AppendDumpsterFinish(nil, 0, targets[:])
+	g.HandleExtension(ctxAt(h, tick+1), &p, protocol.ExtDumpsterFinish, finish[3:])
+
+	frames := h.to(0)
+	_, _, _, bonus := dumpRes(t, frames[len(frames)-2])
+	if bonus != 1 {
+		t.Fatalf("bonus hat = %d, want 1 (first unowned)", bonus)
+	}
+	if g.ownedHat[0]&(1<<1) == 0 {
+		t.Fatal("dropped hat not added to the owned mask")
+	}
+	if _, _, owned, _ := profile(t, frames[len(frames)-1]); owned&(1<<1) == 0 {
+		t.Fatalf("PROFILE owned mask = %X, want hat 1", owned)
+	}
+
+	// The same seed replays the same wheel.
+	seed := dumpsterSeed(tick, 1, 0)
+	t1, c1, h1 := pryWheel(seed, d.Layer)
+	t2, c2, h2 := pryWheel(seed, d.Layer)
+	if t1 != t2 || c1 != c2 || h1 != h2 {
+		t.Fatal("pryWheel is not deterministic")
+	}
+}
+
+func TestDuplicateHatCapsAgree(t *testing.T) {
+	g, m, h := newGame(t)
+	d := m.Dumpsters[0]
+	tick, targets := hatAttempt(t, m, 0, 5)
+	p := engine.PlayerExt{Slot: 0, ID: 5, Layer: d.Layer, X: d.X, Y: d.Y}
+	g.OnPlayerJoin(ctxAt(h, 0), &p)
+	g.ownedHat[0] = 0xFE // every hat owned: the drop becomes bonus Caps
+
+	g.HandleExtension(ctxAt(h, tick), &p, protocol.ExtDumpsterStart, []byte{0})
+	finish := protocol.AppendDumpsterFinish(nil, 0, targets[:])
+	g.HandleExtension(ctxAt(h, tick+1), &p, protocol.ExtDumpsterFinish, finish[3:])
+
+	frames := h.to(0)
+	_, _, reward, bonus := dumpRes(t, frames[len(frames)-2])
+	if bonus != 0 {
+		t.Fatalf("bonus hat = %d, want 0 with every hat owned", bonus)
+	}
+	_, base, _ := pryWheel(dumpsterSeed(tick, 5, 0), d.Layer)
+	if want := base + duplicateHatCaps; reward != want {
+		t.Fatalf("DUMPSTER_RES reward = %d, want %d", reward, want)
+	}
+	if p.Caps != uint64(reward) {
+		t.Fatalf("Caps = %d, want the same %d as DUMPSTER_RES", p.Caps, reward)
+	}
+	if caps, _, _, _ := profile(t, frames[len(frames)-1]); caps != uint64(reward) {
+		t.Fatalf("PROFILE Caps = %d, want %d", caps, reward)
+	}
+}
+
+func TestJoinResetsReusedSlot(t *testing.T) {
+	g, m, h := newGame(t)
+	p := engine.PlayerExt{Slot: 0, ID: 1, X: m.Hideouts[0].X, Y: m.Hideouts[0].Y}
+	g.OnPlayerJoin(ctxAt(h, 0), &p)
+	p.Caps = 1000
+	g.HandleExtension(ctxAt(h, 0), &p, protocol.ExtShopBuy, []byte{1, 1})
+	g.HandleExtension(ctxAt(h, 0), &p, protocol.ExtSplatThrow, []byte{1, 0, 0})
+	g.HandleExtension(ctxAt(h, 0), &p, protocol.ExtEmote, []byte{3})
+	d := m.Dumpsters[0]
+	p.Layer, p.X, p.Y = d.Layer, d.X, d.Y
+	g.HandleExtension(ctxAt(h, 0), &p, protocol.ExtDumpsterStart, []byte{0})
+	if g.ownedHat[0] == 0 || !g.dumpActive[0] || g.splatReady[0] == 0 || g.emoteUntil[0] == 0 {
+		t.Fatalf("setup did not stick: owned %X active %v splat %d emote %d",
+			g.ownedHat[0], g.dumpActive[0], g.splatReady[0], g.emoteUntil[0])
+	}
+
+	// The slot is recycled by a new player: no extension state survives.
+	p = engine.PlayerExt{Slot: 0, ID: 2}
+	g.OnPlayerJoin(ctxAt(h, 100), &p)
+	if p.Caps != 0 || g.ownedHat[0] != 0 || g.dumpActive[0] {
+		t.Fatalf("reused slot kept: caps %d owned %X active %v", p.Caps, g.ownedHat[0], g.dumpActive[0])
+	}
+	if g.dumpReady[0] != 0 || g.splatReady[0] != 0 || g.emoteReady[0] != 0 || g.chatReady[0] != 0 || g.emoteUntil[0] != 0 {
+		t.Fatalf("reused slot kept cooldowns: %d %d %d %d emote %d",
+			g.dumpReady[0], g.splatReady[0], g.emoteReady[0], g.chatReady[0], g.emoteUntil[0])
 	}
 }

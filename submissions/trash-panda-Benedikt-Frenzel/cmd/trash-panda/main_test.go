@@ -68,6 +68,9 @@ func TestParseConfigRejectsZeroPortAndWorkers(t *testing.T) {
 	if _, err := parseConfig([]string{"--workers", "0"}); err == nil || !strings.Contains(err.Error(), "workers must be >= 1") {
 		t.Errorf("--workers 0: err = %v, want a workers error", err)
 	}
+	if _, err := parseConfig([]string{"--max-players", "0"}); err == nil || !strings.Contains(err.Error(), "max-players must be >= 1") {
+		t.Errorf("--max-players 0: err = %v, want a max-players error", err)
+	}
 }
 
 // TestGameWiredTickDoesNotAllocate guards the whole server tick with the game
