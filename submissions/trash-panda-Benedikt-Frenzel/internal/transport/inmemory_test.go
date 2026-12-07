@@ -603,6 +603,65 @@ func TestDrainInboundResetsDst(t *testing.T) {
 	}
 }
 
+// TestGSOSegmentPadding checks the equal-size segments UDP_SEGMENT needs: with
+// GSO every non-final datagram of a multi-datagram tick is exactly DGramMax,
+// while InMemory keeps the natural (unpadded) sizes.
+func TestGSOSegmentPadding(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	var recs []byte
+	for i := 0; i < 250; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	unrel := protocol.AppendState(nil, 5, recs)
+	unrel = protocol.AppendTickEnd(unrel, 5, 0, 0, 0, 0, 0)
+
+	a.SendTickBatch(0, c.session, 5, nil, unrel)
+	sent := takeOwned(a)
+	if len(sent) < 3 {
+		t.Fatalf("snapshot took %d datagrams, want at least 3", len(sent))
+	}
+	for i := 0; i < len(sent)-1; i++ {
+		if len(sent[i]) >= protocol.DGramMax {
+			t.Fatalf("datagram %d is %d bytes without GSO, want no padding", i, len(sent[i]))
+		}
+	}
+
+	a.core.padSegs.Store(true)
+	a.SendTickBatch(0, c.session, 6, nil, unrel)
+	sent = takeOwned(a)
+	if len(sent) < 3 {
+		t.Fatalf("padded snapshot took %d datagrams, want at least 3", len(sent))
+	}
+	var got []byte
+	for i, dg := range sent {
+		if i < len(sent)-1 && len(dg) != protocol.DGramMax {
+			t.Fatalf("datagram %d is %d bytes, want %d with GSO", i, len(dg), protocol.DGramMax)
+		}
+		if len(dg) > protocol.DGramMax {
+			t.Fatalf("datagram %d is %d bytes, past DGramMax", i, len(dg))
+		}
+		data := decodeData(t, dg)
+		for p := 0; p < len(data.Unrel); {
+			f, n, err := protocol.DecodeFrame(data.Unrel[p:])
+			if err != nil {
+				t.Fatalf("datagram %d frame: %v", i, err)
+			}
+			if f.Opcode == protocol.OpState {
+				got = append(got, f.Payload[6:]...)
+			}
+			p += n
+		}
+	}
+	if !bytes.Equal(got, recs) {
+		t.Fatalf("reassembled %d record bytes, want %d", len(got), len(recs))
+	}
+}
+
 func TestMultiDatagramSnapshot(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)

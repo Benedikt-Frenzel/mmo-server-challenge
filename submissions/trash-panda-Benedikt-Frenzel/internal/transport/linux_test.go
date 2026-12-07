@@ -3,10 +3,12 @@
 package transport
 
 import (
+	"bytes"
 	"net"
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -274,6 +276,204 @@ func TestLinuxStartOnceAndPorts(t *testing.T) {
 	}
 	if err := a.Start(0); err == nil {
 		t.Fatal("second Start succeeded")
+	}
+}
+
+// TestLinuxUDPGSO sends one multi-datagram tick through a real socket and
+// checks the receiver gets every individual <= DGramMax datagram with a valid
+// seg/nseg, the whole snapshot and exactly one TICK_END.
+func TestLinuxUDPGSO(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	sid := handshakeLinux(t, conn)
+	waitEvent(t, a, EventConnect)
+
+	// 700 records need seven datagrams (105 records each).
+	var recs []byte
+	for i := 0; i < 700; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	snapshot := protocol.AppendState(nil, 7, recs)
+	snapshot = protocol.AppendTickEnd(snapshot, 7, 1, 0, 0, 0, 0)
+	a.SendTickBatch(0, sid, 7, nil, snapshot)
+	a.FlushWorker(0)
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats after GSO send = (%d, %d), want (0, 0)", dropped, errs)
+	}
+	if !a.gso.Load() {
+		t.Fatal("loopback rejected UDP_SEGMENT; the snapshot went out plain")
+	}
+
+	const wantSegs = 7
+	buf := make([]byte, protocol.DGramMax+1)
+	seen := make([]bool, wantSegs)
+	lens := make([]int, wantSegs)
+	var got []byte
+	tickEnds, lastOp := 0, uint8(0)
+	for n := 0; n < wantSegs; n++ {
+		nr, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("read datagram %d/%d: %v", n, wantSegs, err)
+		}
+		if nr > protocol.DGramMax {
+			t.Fatalf("datagram %d is %d bytes, past DGramMax", n, nr)
+		}
+		data := decodeData(t, buf[:nr])
+		if data.Tick != 7 || data.NSeg != wantSegs || int(data.Seg) >= wantSegs || seen[data.Seg] {
+			t.Fatalf("datagram %d header = %+v", n, data)
+		}
+		seen[data.Seg], lens[data.Seg] = true, nr
+		for p := 0; p < len(data.Unrel); {
+			f, fLen, err := protocol.DecodeFrame(data.Unrel[p:])
+			if err != nil {
+				t.Fatalf("datagram %d frame: %v", n, err)
+			}
+			if f.Opcode == protocol.OpState {
+				got = append(got, f.Payload[6:]...)
+			}
+			if f.Opcode == protocol.OpTickEnd {
+				tickEnds++
+			}
+			lastOp = f.Opcode
+			p += fLen
+		}
+	}
+	for i := 0; i < wantSegs-1; i++ {
+		if lens[i] != protocol.DGramMax {
+			t.Fatalf("segment %d is %d bytes, want a padded %d", i, lens[i], protocol.DGramMax)
+		}
+	}
+	if !bytes.Equal(got, recs) {
+		t.Fatalf("reassembled %d record bytes, want %d", len(got), len(recs))
+	}
+	if tickEnds != 1 || lastOp != protocol.OpTickEnd {
+		t.Fatalf("TICK_END seen %d times, last frame %#x", tickEnds, lastOp)
+	}
+
+	// A single-datagram tick stays unpadded: only train segments are padded.
+	small := protocol.AppendState(nil, 8, protocol.AppendStateRecord(nil, 1, 1, 2, 0))
+	small = protocol.AppendTickEnd(small, 8, 1, 0, 0, 0, 0)
+	a.SendTickBatch(0, sid, 8, nil, small)
+	a.FlushWorker(0)
+	nr, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read single-datagram tick: %v", err)
+	}
+	if nr >= protocol.DGramMax {
+		t.Fatalf("single-datagram tick is %d bytes, want it left short", nr)
+	}
+	data := decodeData(t, buf[:nr])
+	if data.Tick != 8 || data.NSeg != 1 {
+		t.Fatalf("single-datagram tick header = %+v", data)
+	}
+}
+
+// TestLinuxGSOFallbackTwoSockets queues a UDP_SEGMENT train on each of two
+// socketpairs. The first rejection turns GSO off for the whole adapter, and
+// the second batch is still tagged: it must fall back just the same instead
+// of erroring out, so every datagram still goes out.
+func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
+	var pairs [2][2]int
+	for i := range pairs {
+		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pairs[i][0], pairs[i][1] = fds[0], fds[1]
+	}
+	a := NewLinuxUDPAdapter(2)
+	a.fds[0], a.fds[1] = pairs[0][0], pairs[1][0]
+	a.gso.Store(true)
+	a.core.padSegs.Store(true)
+	defer a.Close()
+	for i := range pairs {
+		defer unix.Close(pairs[i][1])
+	}
+
+	// One three-segment tick per (worker, sock), queued before any flush. The
+	// segments are DGramMax, like padSegs builds them, so the plain fallback
+	// resends them one by one.
+	for i := range pairs {
+		for seg := uint8(0); seg < 3; seg++ {
+			d, _ := protocol.AppendDataHeader(nil, uint32(i+1), 0, 1, 1, seg, 3)
+			d = append(d, make([]byte, protocol.DGramMax-len(d))...)
+			a.emit(i, i, addrA, d)
+		}
+		b := &a.workers[i].batches[i]
+		if b.n != 1 || !b.gso {
+			t.Fatalf("socket %d queued %d messages, gso=%t, want one train", i, b.n, b.gso)
+		}
+		b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+		// Break the control message the way a kernel without UDP_SEGMENT
+		// answers one: the tagged message is refused with EINVAL while plain
+		// datagrams still go through.
+		(*unix.Cmsghdr)(unsafe.Pointer(&b.cmsg[0])).Len = 1
+	}
+	for i := range pairs {
+		a.FlushWorker(i)
+	}
+
+	buf := make([]byte, protocol.DGramMax+1)
+	for i := range pairs {
+		for seg := 0; seg < 3; seg++ {
+			n, err := unix.Read(pairs[i][1], buf)
+			if err != nil {
+				t.Fatalf("socket %d read segment %d: %v", i, seg, err)
+			}
+			if n != protocol.DGramMax ||
+				buf[protocol.NsegAt-1] != byte(seg) || buf[protocol.NsegAt] != 3 {
+				t.Fatalf("socket %d segment %d: %d bytes, seg %d nseg %d", i, seg, n,
+					buf[protocol.NsegAt-1], buf[protocol.NsegAt])
+			}
+		}
+		if n, err := unix.Read(pairs[i][1], buf); err != unix.EAGAIN {
+			t.Fatalf("socket %d has an extra datagram (%d, %v)", i, n, err)
+		}
+	}
+	if a.gso.Load() {
+		t.Fatal("GSO still enabled after a rejection")
+	}
+	if a.core.padSegs.Load() {
+		t.Fatal("padSegs still enabled after a rejection")
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestLinuxTwoTrainsOneBatch checks that a finished tick closes its train
+// instead of flushing it away: a second client's multi-datagram tick queues a
+// second message in the same batch.
+func TestLinuxTwoTrainsOneBatch(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	a.gso.Store(true)
+	for sid := uint32(1); sid <= 2; sid++ {
+		for seg := uint8(0); seg < 3; seg++ {
+			d, _ := protocol.AppendDataHeader(nil, sid, 0, 1, 1, seg, 3)
+			a.emit(0, 0, addrA, d)
+		}
+	}
+	b := &a.workers[0].batches[0]
+	if b.n != 2 {
+		t.Fatalf("b.n = %d, want 2 (one train per client)", b.n)
+	}
+	if b.segs[0] != 3 || b.segs[1] != 3 {
+		t.Fatalf("segs = %d, want two 3-segment trains", b.segs[:2])
+	}
+	if b.open {
+		t.Fatal("batch left a train open")
 	}
 }
 

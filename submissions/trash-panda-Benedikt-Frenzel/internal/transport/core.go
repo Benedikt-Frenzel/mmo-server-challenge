@@ -150,6 +150,10 @@ type core struct {
 	inEventsMax int
 	inBytesMax  int
 
+	// padSegs zero-pads every non-final datagram of a multi-datagram tick to
+	// DGramMax, so the Linux adapter can send the tick as one UDP GSO message.
+	padSegs atomic.Bool
+
 	// Per fan-out worker packing scratch; a worker is one goroutine at a time.
 	scratch  [][]byte
 	segStart [][]int32
@@ -640,6 +644,11 @@ func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []
 	}
 }
 
+// zeroPad pads the non-final segments of a tick to DGramMax. It lives at
+// package level because it is only ever read; a local copy would clear 1400
+// stack bytes on every pack call.
+var zeroPad [protocol.DGramMax]byte
+
 // pack writes one session's tick into datagrams. Every datagram of the tick
 // shares seg/nseg, with reliable messages first and the unreliable snapshot
 // last, exactly as docs/PROTOCOL.md describes. It runs under s.mu; the caller
@@ -650,6 +659,7 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	ack := s.recvNext
 	var nrel uint16
 	nrelAt := 0
+	pad := c.padSegs.Load()
 
 	// Reserve room for the snapshot while leaving room for reliable progress.
 	relLimit := maxSegs
@@ -665,6 +675,11 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	open := func() {
 		if len(starts) > 0 {
 			protocol.SetNRel(d, nrelAt, nrel)
+			if pad {
+				// Equal-size segments: only the final datagram may be short,
+				// which is what gso_size = DGramMax needs.
+				d = append(d, zeroPad[:protocol.DGramMax-(len(d)-int(starts[len(starts)-1]))]...)
+			}
 		}
 		seg := len(starts)
 		starts = append(starts, int32(len(d)))
