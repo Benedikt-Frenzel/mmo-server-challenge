@@ -41,8 +41,8 @@ type Map struct {
 	Free uint8
 	// Hot is the mask of layers the hotspot may land in.
 	Hot uint8
-	// Hideouts and Dumpsters are the static landmarks placed by Generate;
-	// the file format doesn't carry them, so Load leaves them empty.
+	// Hideouts and Dumpsters are the static landmarks derived from the
+	// cells by PlaceLandmarks (Generate and Load both fill them).
 	Hideouts  []Landmark
 	Dumpsters []Landmark
 
@@ -126,13 +126,19 @@ func (m *Map) Step(x, y, dx, dy float32, layer uint8) (nx, ny float32) {
 	return x, y
 }
 
-// Load reads a terrain.txt.
+// Load reads a terrain.txt. The file format carries no landmarks, so they are
+// derived deterministically from the cells afterwards.
 func Load(path string) (*Map, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	return parse(string(data))
+	m, err := parse(string(data))
+	if err != nil {
+		return nil, err
+	}
+	m.PlaceLandmarks()
+	return m, nil
 }
 
 func parse(text string) (*Map, error) {

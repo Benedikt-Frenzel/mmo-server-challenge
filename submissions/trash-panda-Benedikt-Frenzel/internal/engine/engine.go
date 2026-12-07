@@ -86,6 +86,23 @@ func (c Config) withDefaults() Config {
 type TickContext struct {
 	Tick uint32
 	Now  time.Time
+	// Host queues extension frames and reaches other players.
+	Host ExtHost
+	// Players is the joined-player view handed to OnTick. The rules may edit
+	// it in place; the engine commits the changes before encoding STATE. It is
+	// nil in every other callback.
+	Players []PlayerExt
+}
+
+// ExtHost is the engine half of the game extension seam: the outbound frames a
+// Rules implementation may queue on the reliable lane.
+type ExtHost interface {
+	// Send queues frame for the joined player in slot.
+	Send(slot int, frame []byte)
+	// Broadcast queues frame for every joined player within radius of (x, y).
+	Broadcast(x, y, radius float32, frame []byte)
+	// BroadcastAll queues frame for every joined player.
+	BroadcastAll(frame []byte)
 }
 
 // PlayerExt is a view of one player handed to Rules for a single call. Fields
@@ -105,8 +122,8 @@ type PlayerExt struct {
 // Rules is the optional game seam (SPEC.md §2 Module 5). The engine works
 // with a nil Rules; internal/game plugs in later without touching the engine.
 type Rules interface {
-	OnPlayerJoin(p *PlayerExt)
-	OnUseReward(p *PlayerExt, outcome uint16, reward uint64)
+	OnPlayerJoin(ctx TickContext, p *PlayerExt)
+	OnUseReward(ctx TickContext, p *PlayerExt, outcome uint16, reward uint64)
 	HandleExtension(ctx TickContext, p *PlayerExt, opcode uint8, payload []byte)
 	OnTick(ctx TickContext)
 }
@@ -157,6 +174,8 @@ type Engine struct {
 
 	grid spatialGrid
 	recs []byte
+	// extScratch is the per-tick joined-player view handed to Rules.OnTick.
+	extScratch []PlayerExt
 
 	inBuf []transport.InboundEvent
 
@@ -211,6 +230,9 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 
 		fanStart: make(chan struct{}, cfg.Workers),
 		nextID:   1,
+	}
+	if rules != nil {
+		e.extScratch = make([]PlayerExt, n)
 	}
 	e.hotX, e.hotY = m.HotspotAt(cfg.HotspotSeed, 0)
 	e.workers = make([]*fanWorker, cfg.Workers)
@@ -289,11 +311,37 @@ func (e *Engine) StepTick(now time.Time) {
 	}
 	e.grid.build(e)
 	if e.rules != nil {
-		e.rules.OnTick(e.tickCtx())
+		e.tickRules()
 	}
 	e.encodeRecords()
 	e.fanout()
 	e.tick++
+}
+
+// tickRules hands the rules the joined-player view and commits what OnTick
+// changed (emote expiry) before STATE records are encoded.
+func (e *Engine) tickRules() {
+	ps := e.extScratch[:len(e.active)]
+	for i, s := range e.active {
+		ps[i] = e.playerExt(s)
+	}
+	ctx := e.tickCtx()
+	ctx.Players = ps
+	e.rules.OnTick(ctx)
+	for i := range ps {
+		e.commitExt(&ps[i])
+	}
+}
+
+// commitExt writes the fields OnTick may change back into the SoA state.
+func (e *Engine) commitExt(p *PlayerExt) {
+	s := int32(p.Slot)
+	e.unlocked[s] = p.UnlockedLayerMask
+	e.caps[s] = p.Caps
+	if p.Hat&7 != e.hat[s] || p.Emote&7 != e.emote[s] {
+		e.hat[s], e.emote[s] = p.Hat&7, p.Emote&7
+		e.flags[s] = protocol.PackFlags(e.layer[s], e.hat[s], e.emote[s])
+	}
 }
 
 // sweepPending drops sessions that connected but never sent HELLO after 5 s.
@@ -310,7 +358,7 @@ func (e *Engine) sweepPending() {
 }
 
 func (e *Engine) tickCtx() TickContext {
-	return TickContext{Tick: e.tick, Now: e.now}
+	return TickContext{Tick: e.tick, Now: e.now, Host: e}
 }
 
 // ---------------------------------------------------------------- players
@@ -398,7 +446,7 @@ func (e *Engine) join(slot int32, payload []byte) {
 	e.rel[slot] = protocol.AppendHotspot(e.rel[slot], e.tick, e.hotX, e.hotY, hotspotRadius)
 	if e.rules != nil {
 		p := e.playerExt(slot)
-		e.rules.OnPlayerJoin(&p)
+		e.rules.OnPlayerJoin(e.tickCtx(), &p)
 		e.applyExt(slot, &p)
 	}
 }
@@ -479,7 +527,7 @@ func (e *Engine) onUse(slot int32, seq uint32) {
 	e.rel[slot] = protocol.AppendUseResult(e.rel[slot], seq, outcome, e.balance[slot])
 	if e.rules != nil {
 		p := e.playerExt(slot)
-		e.rules.OnUseReward(&p, outcome, reward)
+		e.rules.OnUseReward(e.tickCtx(), &p, outcome, reward)
 		e.applyExt(slot, &p)
 	}
 }
@@ -520,6 +568,35 @@ func (e *Engine) jumpHotspot(period uint32) {
 	e.hotX, e.hotY = e.m.HotspotAt(e.cfg.HotspotSeed, period)
 	for _, s := range e.active {
 		e.rel[s] = protocol.AppendHotspot(e.rel[s], e.tick, e.hotX, e.hotY, hotspotRadius)
+	}
+}
+
+// ---------------------------------------------------------------- extension host
+
+// Send queues an extension frame for one joined player (ExtHost).
+func (e *Engine) Send(slot int, frame []byte) {
+	if slot < 0 || slot >= len(e.joined) || !e.joined[slot] {
+		return
+	}
+	e.rel[slot] = append(e.rel[slot], frame...)
+}
+
+// Broadcast queues an extension frame for every joined player within radius of
+// (x, y) (ExtHost).
+func (e *Engine) Broadcast(x, y, radius float32, frame []byte) {
+	r2 := radius * radius
+	for _, s := range e.active {
+		dx, dy := e.x[s]-x, e.y[s]-y
+		if dx*dx+dy*dy <= r2 {
+			e.rel[s] = append(e.rel[s], frame...)
+		}
+	}
+}
+
+// BroadcastAll queues an extension frame for every joined player (ExtHost).
+func (e *Engine) BroadcastAll(frame []byte) {
+	for _, s := range e.active {
+		e.rel[s] = append(e.rel[s], frame...)
 	}
 }
 

@@ -312,6 +312,39 @@ func TestCommittedTerrain(t *testing.T) {
 	}
 }
 
+func TestLoadDerivesLandmarks(t *testing.T) {
+	m, err := Load(filepath.Join("..", "..", "terrain.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Hideouts) != 10 {
+		t.Fatalf("got %d hideouts, want 10", len(m.Hideouts))
+	}
+	if len(m.Dumpsters) != 40 {
+		t.Fatalf("got %d dumpsters, want 40", len(m.Dumpsters))
+	}
+	perLayer := [4]int{}
+	for _, d := range m.Dumpsters {
+		if d.Layer >= 4 || !m.Allows(d.X, d.Y, d.Layer) {
+			t.Errorf("dumpster %+v is not on a cell allowing its layer", d)
+			continue
+		}
+		perLayer[d.Layer]++
+	}
+	if perLayer != [4]int{10, 10, 10, 10} {
+		t.Errorf("dumpsters per layer = %v, want 10 each", perLayer)
+	}
+	again, err := Load(filepath.Join("..", "..", "terrain.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range m.Hideouts {
+		if m.Hideouts[i] != again.Hideouts[i] || m.Dumpsters[i] != again.Dumpsters[i] {
+			t.Fatalf("landmark %d differs between two loads", i)
+		}
+	}
+}
+
 func TestLoadFormatRoundTrip(t *testing.T) {
 	m := Generate(7)
 	back, err := parse(m.Format())

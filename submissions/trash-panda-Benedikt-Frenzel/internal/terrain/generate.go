@@ -86,10 +86,20 @@ func Generate(seed uint64) *Map {
 	}
 
 	m := newMap(cells, 3, 1)
+	m.PlaceLandmarks()
+	return m
+}
 
-	// Candidate cells per landmark kind, picked without replacement.
+// PlaceLandmarks fills Hideouts and Dumpsters on a map that carries none.
+// terrain.txt has no room for landmarks, so a loaded map derives them from
+// the cells alone; Generate uses the same derivation, so server, client and
+// tests agree without carrying the generator's RNG state.
+func (m *Map) PlaceLandmarks() {
+	if len(m.Hideouts) > 0 || len(m.Dumpsters) > 0 {
+		return
+	}
 	var park, alley, sewer, roof []int
-	for i, c := range cells {
+	for i, c := range m.cells {
 		switch {
 		case c&2 != 0:
 			park = append(park, i)
@@ -101,58 +111,34 @@ func Generate(seed uint64) *Map {
 			roof = append(roof, i)
 		}
 	}
-	pick := func(cands []int, k int) []int {
-		for i := 0; i < k; i++ {
-			j := i + int(rng.Below(uint32(len(cands)-i)))
-			cands[i], cands[j] = cands[j], cands[i]
+	// Strided picks spread each kind over the map instead of clustering.
+	add := func(cands []int, k int, layer uint8) {
+		n := min(k, len(cands))
+		for i := 0; i < n; i++ {
+			m.Dumpsters = append(m.Dumpsters, landmark(cands[i*len(cands)/n], layer))
 		}
-		return cands[:k]
 	}
-	for _, i := range pick(park, 10) {
-		m.Dumpsters = append(m.Dumpsters, landmark(i, 1))
-	}
-	for _, i := range pick(alley, 10) {
-		m.Dumpsters = append(m.Dumpsters, landmark(i, 0))
-	}
-	for _, i := range pick(sewer, 10) {
-		m.Dumpsters = append(m.Dumpsters, landmark(i, 2))
-	}
-	for _, i := range pick(roof, 10) {
-		m.Dumpsters = append(m.Dumpsters, landmark(i, 3))
-	}
+	add(park, 10, 1)
+	add(alley, 10, 0)
+	add(sewer, 10, 2)
+	add(roof, 10, 3)
 
-	// Ten Trash King Hideouts, one in each of ten distinct districts.
-	districts := make([]int, 16)
-	for i := range districts {
-		districts[i] = i
-	}
-	used := make(map[int]bool, len(m.Dumpsters))
-	for _, d := range m.Dumpsters {
-		used[cellOf(d.X, d.Y)] = true
-	}
-	for _, d := range pick(districts, 10) {
-		dx, dy := d%4, d/4
-		cell := -1
-		for tries := 0; tries < 1000; tries++ {
-			c := dx*100 + int(rng.Below(100))
-			r := dy*100 + int(rng.Below(100))
-			i := r*Grid + c
-			if cells[i]&1 != 0 && !used[i] {
-				cell = i
-				break
-			}
-		}
-		for i := dx * 100; i < (dx+1)*100 && cell < 0; i++ {
-			for r := dy * 100; r < (dy+1)*100 && cell < 0; r++ {
-				if idx := r*Grid + i; cells[idx]&1 != 0 && !used[idx] {
-					cell = idx
+	// One hideout in each of ten districts, on open Layer 0 ground.
+	for d := 0; d < 16 && len(m.Hideouts) < 10; d++ {
+		ox, oy := d%4*100, d/4*100
+		found := -1
+		for r := oy; r < oy+100 && found < 0; r++ {
+			for c := ox; c < ox+100; c++ {
+				if i := r*Grid + c; m.cells[i]&1 != 0 {
+					found = i
+					break
 				}
 			}
 		}
-		m.Hideouts = append(m.Hideouts, landmark(cell, 0))
-		used[cell] = true
+		if found >= 0 {
+			m.Hideouts = append(m.Hideouts, landmark(found, 0))
+		}
 	}
-	return m
 }
 
 func landmark(cell int, layer uint8) Landmark {

@@ -822,12 +822,12 @@ type recordRules struct {
 	extPayload         []byte
 }
 
-func (r *recordRules) OnPlayerJoin(p *PlayerExt) {
+func (r *recordRules) OnPlayerJoin(ctx TickContext, p *PlayerExt) {
 	r.joins++
 	p.UnlockedLayerMask |= 4
 }
 
-func (r *recordRules) OnUseReward(p *PlayerExt, outcome uint16, reward uint64) {
+func (r *recordRules) OnUseReward(ctx TickContext, p *PlayerExt, outcome uint16, reward uint64) {
 	r.uses++
 	p.Caps += 1000
 }
@@ -873,6 +873,40 @@ func TestRulesSeam(t *testing.T) {
 	}
 	if e.caps[s] != 1000 {
 		t.Fatalf("caps = %d, want exactly the rules bonus (no double credit)", e.caps[s])
+	}
+}
+
+func TestExtHost(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	c := h.addClient()
+	h.join(a)
+	h.join(b)
+	h.join(c)
+	sa, sb, sc := h.slot(a), h.slot(b), h.slot(c)
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 1150, 1000 // exactly 150 units: inside
+	h.e.x[sc], h.e.y[sc] = 1151, 1000 // 151 units: outside
+
+	frame := protocol.AppendChatEvt(nil, h.e.id[sa], "hi")
+	h.e.Broadcast(1000, 1000, 150, frame)
+	if !bytes.Contains(h.e.rel[sa], frame) || !bytes.Contains(h.e.rel[sb], frame) {
+		t.Fatal("Broadcast missed a player within 150 units")
+	}
+	if bytes.Contains(h.e.rel[sc], frame) {
+		t.Fatal("Broadcast reached a player beyond 150 units")
+	}
+
+	h.e.BroadcastAll(frame)
+	if !bytes.Contains(h.e.rel[sc], frame) {
+		t.Fatal("BroadcastAll missed a joined player")
+	}
+
+	h.e.Send(int(sc), frame)
+	h.e.Send(int(h.e.nextSlot), frame) // not joined: dropped
+	if got := bytes.Count(h.e.rel[sc], frame); got != 2 {
+		t.Fatalf("player got the frame %d times, want 2 (BroadcastAll + Send)", got)
 	}
 }
 

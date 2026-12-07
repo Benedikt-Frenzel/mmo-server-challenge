@@ -87,10 +87,11 @@ The server is structured into **five deep modules** separated by clean **seams**
 ### Module 5: `game` (`internal/game`)
 - **Responsibility:** Trash Panda Tycoon domain rules on top of the core contract: Caps currency, Layer Pass unlocks (`Sewer Pass`, `Trash Glider`), 7 collectible Hats, deterministic Gold Dumpster lid-prying minigame replay/verification, Splat projectile broadcasts, local Chat rate limiting, and 16×16 density heatmap generation.
 - **Interface:**
-  - `OnPlayerJoin(p *PlayerExt)`
-  - `OnUseReward(p *PlayerExt, outcome uint16, reward uint64)` (credits Caps 1:1 alongside Core Balance)
+  - `OnPlayerJoin(ctx TickContext, p *PlayerExt)`
+  - `OnUseReward(ctx TickContext, p *PlayerExt, outcome uint16, reward uint64)` (credits Caps 1:1 alongside Core Balance)
   - `HandleExtension(ctx TickContext, p *PlayerExt, opcode uint8, payload []byte)`
-  - `BuildHeatmap(grid *SpatialGrid, dst *[256]byte)` (every 100 ticks / 5 s)
+  - `OnTick(ctx TickContext)` (emote auto-expiry, then `BuildHeatmap(players []PlayerExt, dst *[256]byte)` + `HEATMAP` broadcast every 100 ticks / 5 s)
+  - `TickContext.Host` (`ExtHost`: `Send`, `Broadcast`, `BroadcastAll`) queues extension frames on the reliable lane.
 
 ---
 

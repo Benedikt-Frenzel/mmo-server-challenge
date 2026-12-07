@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"trash-panda/internal/engine"
+	"trash-panda/internal/game"
 	"trash-panda/internal/terrain"
 	"trash-panda/internal/transport"
 )
@@ -106,7 +107,7 @@ func run() error {
 		MaxPlayers:  cfg.maxPlayers,
 		Workers:     cfg.workers,
 		HotspotSeed: cfg.seed,
-	}, m, tx, nil)
+	}, m, tx, game.New(m, cfg.maxPlayers))
 	if err := eng.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
