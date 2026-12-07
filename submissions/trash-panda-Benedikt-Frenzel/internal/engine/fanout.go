@@ -11,10 +11,6 @@ const (
 	// fanChunk is how many active players one worker claims at a time before
 	// stealing the next block, so dense hotspots spread over every worker.
 	fanChunk = 16
-	// nearScan is the near-ring cell radius: 50 plus slack so the cell walk
-	// never misses a player at exactly 50.
-	nearScan  = 55.0
-	nearScan2 = nearScan * nearScan
 )
 
 // fanWorker is one goroutine of the fixed fan-out pool, with its own scratch
@@ -93,15 +89,18 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 	}
 
 	full := (tick+e.id[v])%farEvery == 0
-	scan, scan2 := float32(nearScan), float32(nearScan2)
+	scan, scan2 := float32(nearRadius), float32(nearRadius2)
 	if full {
 		scan, scan2 = aoiKeep, aoiKeep2
 	}
 
 	keptN := 0
 	g := &e.grid
-	rowLo := cellAxis(vy - scan)
-	rowHi := cellAxis(vy + scan)
+	// The 0.01 pad, like wdt's slack, guards float rounding at exactly 50 so
+	// the walk never misses the boundary row (full-cycle rows it adds are
+	// pruned by ddy > scan below).
+	rowLo := cellAxis(vy - scan - 0.01)
+	rowHi := cellAxis(vy + scan + 0.01)
 	for gy := rowLo; gy <= rowHi; gy++ {
 		top := float32(gy) * terrain.CellSize
 		bot := top + terrain.CellSize
@@ -139,7 +138,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 			seen := w.stamp[s] == was|uint64(id)
 			if !seen {
 				// Entry only inside 150, and off the cycle only inside 50.
-				if d2 > aoiRadius2 || (!full && d2 > nearRadius2) {
+				if d2 > aoiRadius2 {
 					continue
 				}
 				e.rel[v] = protocol.AppendInfo(e.rel[v], id, e.names[s])
@@ -153,7 +152,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
 				w.addRecord(e, s)
 				keptN++
-			} else if d2 <= nearRadius2 {
+			} else {
 				w.addRecord(e, s)
 			}
 		}
