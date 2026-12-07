@@ -104,16 +104,16 @@ The server is structured into **five deep modules** separated by clean **seams**
   hotspot 1
   ```
 - **Bitmask semantics:**
-  - **Bit 0 (`1`) — Layer 0 (Street, free):** Roads, sidewalks, parks, plazas, alleys (~85% of map). All new players spawn uniformly across open Layer 0 cells. The **Pizza Truck** (`hotspot 1`) always lands here.
-  - **Bit 1 (`2`) — Layer 1 (Hedge, free):** Park hedges, bushes, and shallow creeks overlapping Layer 0 at park borders (mask `3` at entryways, `2` inside dense hedges).
+  - **Bit 0 (`1`) — Layer 0 (Street, free):** Roads, sidewalks, parks, plazas, alleys (~97% of map). All new players spawn uniformly across open Layer 0 cells. The **Pizza Truck** (`hotspot 1`) always lands here.
+  - **Bit 1 (`2`) — Layer 1 (Hedge, free):** Park hedges and bushes overlapping Layer 0 across every park (mask `3`), with mask `2` only in small dense clumps.
   - **Bit 2 (`4`) — Layer 2 (Sewer, locked — `Sewer Pass`):** Underground shortcut tunnels connecting districts, entered via **Manholes** (mask `5` = Layer 0+2) distributed across every district (ensuring bots easily reach a locked-layer cell for the `REJECT(0x04, 17)` check).
-  - **Bit 3 (`8`) — Layer 3 (Rooftop, locked — `Trash Glider`):** Building rooftops (~10–12% of map, blocked on Layers 0–2, walkable on Layer 3!) connected to streets via **Launch Ramps** (mask `9` = Layer 0+3).
+  - **Bit 3 (`8`) — Layer 3 (Rooftop, locked — `Trash Glider`):** Compact 4×4 building rooftops (~2.5% of map, blocked on Layers 0–2, walkable on Layer 3!) connected to streets via **Launch Ramps** (mask `9` = Layer 0+3).
 - **Validity guarantees (checked by `terrain.Validate()` and `tide-bot --terrain`):**
-  1. Blocked (`0`) cells ≤ 12% (well below the 20% cap).
+  1. Blocked (`0`) cells ≤ 12% (the generated city has none).
   2. Every allowed `(cell, layer)` pair is mutually reachable.
   3. Every aligned 10×10-cell window has open Layer 0 ground.
   4. Every free `(cell, layer)` pair is reachable using free layers (`0` and `1`) only.
-  5. Wide avenues ensure ≥ 95% of hotspot-chasing bots arrive before each 60 s jump (limit is 50%).
+  5. Street-level parks and compact buildings keep every hotspot-eligible cell at ≥ 85% standable Layer 0 ground within 300 units; wide avenues ensure ≥ 95% of hotspot-chasing bots arrive before each 60 s jump (limit is 50%).
 - **Static Landmarks (deterministic from map seed, shared by server & browser client):**
   - **10 Trash King Hideouts** (spread across districts, interaction radius 80 units) for shopping.
   - **40 Gold Dumpsters** (20 in Parks/Alleys on Layer 0/1, 10 in Sewers on Layer 2, 10 on Rooftops on Layer 3).

@@ -9,7 +9,8 @@ import (
 
 // Reference vectors below were printed from crates/common (Rust) directly:
 // SplitMix64, HotspotPath on the open map / the committed city map / a map
-// with almost no hotspot cells (the snap fallback), and step_terrain.
+// that forces one redraw / a map with almost no hotspot cells (the snap
+// fallback), and step_terrain.
 
 func openTestMap() *Map {
 	cells := make([]uint8, Grid*Grid)
@@ -72,6 +73,12 @@ func TestHotspotAtParity(t *testing.T) {
 	}
 	snap := newMap(snapCells, 3, 1)
 
+	// The redraw loop: only Layer 0 is hot (the city's hotspot mask), so
+	// the rooftop '8' cell seed 42's period-1 first draw lands on misses.
+	redraw := openTestMap()
+	redraw.Hot = 1
+	redraw.Set(265, 195, 8)
+
 	type hotCase struct {
 		m     *Map
 		seed  uint64
@@ -100,8 +107,8 @@ func TestHotspotAtParity(t *testing.T) {
 		{city, 42, 1, 0x40b9eddcc41f037d, 0x40b31ae1dd48f2c0},
 		{city, 42, 2, 0x40b3644033d6b1b6, 0x40bcd4aa90828ca1},
 		{city, 12345, 0, 0x409a86de39f44877, 0x40a24eb30be96cac},
-		{city, 12345, 1, 0x40a7c1c349996b22, 0x40b3a1de71d07d36},
-		{city, 12345, 2, 0x408de286c6faf8a0, 0x40b32038660fadde},
+		{city, 12345, 1, 0x40ae65083e12d3dc, 0x40b126b28237b73b},
+		{city, 12345, 2, 0x40b471ae35590d62, 0x40bba1376e137e1a},
 
 		// snap_hotspot fallback: 1000 draws all miss, the nearest hot cell wins.
 		{snap, 0, 0, 0x40b37b8000000000, 0x40b37b8000000000},
@@ -110,6 +117,10 @@ func TestHotspotAtParity(t *testing.T) {
 		{snap, 42, 0, 0x40b3df8000000000, 0x40b4118000000000},
 		{snap, 42, 1, 0x40b3df8000000000, 0x40b4118000000000},
 		{snap, 42, 2, 0x40b3df8000000000, 0x40b4118000000000},
+
+		// redraw: seed 42 period 1's first draw lands on the rooftop cell
+		// above, the second draw stands.
+		{redraw, 42, 1, 0x40b57c78eac632e5, 0x40b14cfa3ecb11d4},
 	}
 	for i, tc := range cases {
 		gotX, gotY := tc.m.HotspotAt(tc.seed, tc.k)
@@ -216,8 +227,8 @@ func TestGenerateValidates(t *testing.T) {
 				}
 			}
 		}
-		if share := float64(roof) / float64(Grid*Grid); share < 0.10 || share > 0.12 {
-			t.Errorf("seed %d: %.2f%% rooftop, want 10-12%%", seed, 100*share)
+		if share := float64(roof) / float64(Grid*Grid); share < 0.02 || share > 0.03 {
+			t.Errorf("seed %d: %.2f%% rooftop, want 2-3%%", seed, 100*share)
 		}
 	}
 }
@@ -259,6 +270,52 @@ func TestGenerateWindowsHaveLayer0(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestHotspotCellsStayOpen guards the M4 hotspot fix: a 60 s jump must land
+// where a crowd can spread, not in a pocket walled in by hedge and buildings.
+func TestHotspotCellsStayOpen(t *testing.T) {
+	m, err := Load(filepath.Join("..", "..", "terrain.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const radius = 300.0
+	const reach = int(radius / CellSize)
+	standable := func(c, r int) float64 {
+		cx := (float64(c) + 0.5) * CellSize
+		cy := (float64(r) + 0.5) * CellSize
+		total, open := 0, 0
+		for rr := max(r-reach, 0); rr <= min(r+reach, Grid-1); rr++ {
+			for cc := max(c-reach, 0); cc <= min(c+reach, Grid-1); cc++ {
+				dx := (float64(cc)+0.5)*CellSize - cx
+				dy := (float64(rr)+0.5)*CellSize - cy
+				if dx*dx+dy*dy > radius*radius {
+					continue
+				}
+				total++
+				if m.Mask(cc, rr)&1 != 0 {
+					open++
+				}
+			}
+		}
+		return float64(open) / float64(total)
+	}
+
+	tight, hot := 0, 0
+	for r := 0; r < Grid; r++ {
+		for c := 0; c < Grid; c++ {
+			if m.Mask(c, r)&m.Hot == 0 {
+				continue
+			}
+			hot++
+			if standable(c, r) < 0.85 {
+				tight++
+			}
+		}
+	}
+	if tight != 0 {
+		t.Errorf("%d of %d hotspot cells have <85%% standable Layer 0 within %.0f units, want 0", tight, hot, radius)
 	}
 }
 
