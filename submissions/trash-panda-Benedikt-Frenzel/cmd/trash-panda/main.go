@@ -9,6 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"runtime"
@@ -34,6 +36,7 @@ type config struct {
 	terrainPath string
 	workers     int
 	maxPlayers  int
+	pprofAddr   string
 }
 
 // parseConfig reads args and the environment. A flag given on the command line
@@ -45,6 +48,7 @@ func parseConfig(args []string) (config, error) {
 	terrainPath := fs.String("terrain", "terrain.txt", "terrain map file")
 	workers := fs.Int("workers", runtime.NumCPU(), "fan-out worker pool size")
 	maxPlayers := fs.Int("max-players", 65536, "preallocated player slots")
+	pprofAddr := fs.String("pprof", "", "pprof HTTP listen address (e.g. localhost:6060); empty disables it")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -80,6 +84,7 @@ func parseConfig(args []string) (config, error) {
 		terrainPath: *terrainPath,
 		workers:     *workers,
 		maxPlayers:  *maxPlayers,
+		pprofAddr:   *pprofAddr,
 	}, nil
 }
 
@@ -97,6 +102,15 @@ func run() error {
 		return fmt.Errorf("invalid terrain %s: %w", cfg.terrainPath, err)
 	}
 
+	if cfg.pprofAddr != "" {
+		go func() {
+			log.Printf("pprof listening on %s", cfg.pprofAddr)
+			if err := http.ListenAndServe(cfg.pprofAddr, nil); err != nil {
+				log.Printf("pprof: %v", err)
+			}
+		}()
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -106,6 +120,12 @@ func run() error {
 		return fmt.Errorf("start transport on port %d: %w", cfg.port, err)
 	}
 	defer tx.Close()
+
+	defer func() {
+		if dropped, errs := tx.SendStats(); dropped > 0 || errs > 0 {
+			log.Printf("send pressure: %d datagrams dropped, %d send errors", dropped, errs)
+		}
+	}()
 
 	eng := engine.New(engine.Config{
 		MaxPlayers:  cfg.maxPlayers,

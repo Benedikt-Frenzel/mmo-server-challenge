@@ -33,16 +33,39 @@ const (
 	hotspotTries  = 1000
 )
 
+// HotspotPath is an incremental walk of the hotspot schedule. It keeps the
+// running position and RNG state, so period N costs one Advance instead of
+// replaying periods 0..N-1 like HotspotAt.
+type HotspotPath struct {
+	m   *Map
+	rng SplitMix64
+	x   float64
+	y   float64
+}
+
+// NewHotspotPath computes period 0 for seed. It returns a value, so a caller
+// that keeps it on the stack never allocates.
+func (m *Map) NewHotspotPath(seed uint64) HotspotPath {
+	p := HotspotPath{m: m, rng: SplitMix64{State: seed}}
+	p.x, p.y = m.hotspotStart(&p.rng)
+	return p
+}
+
+// At returns the current period's position.
+func (p *HotspotPath) At() (x, y float32) { return float32(p.x), float32(p.y) }
+
+// Advance moves exactly one period (60 s) forward.
+func (p *HotspotPath) Advance() { p.x, p.y = p.m.hotspotAdvance(&p.rng, p.x, p.y) }
+
 // HotspotAt is the hotspot position for `period` on this map, exactly as
 // HotspotPath::new + advance compute it: splitmix64(seed), a redraw while the
 // point's cell doesn't allow a hotspot layer, and snap_hotspot as fallback.
 func (m *Map) HotspotAt(seed uint64, period uint32) (x, y float32) {
-	rng := SplitMix64{State: seed}
-	px, py := m.hotspotStart(&rng)
+	p := m.NewHotspotPath(seed)
 	for k := uint32(0); k < period; k++ {
-		px, py = m.hotspotAdvance(&rng, px, py)
+		p.Advance()
 	}
-	return float32(px), float32(py)
+	return p.At()
 }
 
 func (m *Map) hotspotStart(rng *SplitMix64) (x, y float64) {

@@ -16,6 +16,7 @@ type fanWorker struct {
 	next   []uint64 // this viewer's visible set, packed (id<<32 | slot)
 	leaves []uint32 // ids that left view
 	recs   []byte   // STATE records to send this tick
+	unrel  []byte   // this viewer's unreliable snapshot
 }
 
 // fanout distributes the active players over the pool and flushes each
@@ -86,6 +87,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		w.stamp[uint32(p)] = was | uint64(uint32(p>>32))
 	}
 
+	keptN := 0
 	g := &e.grid
 	rowLo := cellAxis(vy - aoiKeep)
 	rowHi := cellAxis(vy + aoiKeep)
@@ -132,15 +134,22 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 			if !seen {
 				e.rel[v] = protocol.AppendInfo(e.rel[v], id, e.names[s])
 				w.addRecord(e, s)
-			} else if d2 <= nearRadius2 || (tick+id)%farEvery == 0 {
-				w.addRecord(e, s)
+			} else {
+				keptN++
+				if d2 <= nearRadius2 || (tick+id)%farEvery == 0 {
+					w.addRecord(e, s)
+				}
 			}
 		}
 	}
 
-	for _, p := range prev {
-		if w.stamp[uint32(p)] != kept|uint64(uint32(p>>32)) {
-			w.leaves = append(w.leaves, uint32(p>>32))
+	// The leave pass is another walk over last tick's set; when every one of
+	// them was seen again there is nothing to leave.
+	if keptN != len(prev) {
+		for _, p := range prev {
+			if w.stamp[uint32(p)] != kept|uint64(uint32(p>>32)) {
+				w.leaves = append(w.leaves, uint32(p>>32))
+			}
 		}
 	}
 	for off := 0; off < len(w.leaves); off += leaveChunk {
@@ -149,7 +158,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 	}
 	e.vis[v] = append(e.vis[v][:0], w.next...)
 
-	unrel := e.unrel[v][:0]
+	unrel := w.unrel[:0]
 	recs := w.recs
 	for len(recs) > 0 {
 		n := min(len(recs)/protocol.StateRecordSize, stateChunk)
@@ -157,13 +166,8 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		recs = recs[n*protocol.StateRecordSize:]
 	}
 	unrel = protocol.AppendTickEnd(unrel, tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
-	e.unrel[v] = unrel
-	if rel := e.rel[v]; len(rel) > 0 {
-		e.relArg[v][0] = rel
-		e.tx.SendTickBatch(w.id, e.session[v], tick, e.relArg[v][:], unrel)
-	} else {
-		e.tx.SendTickBatch(w.id, e.session[v], tick, nil, unrel)
-	}
+	w.unrel = unrel
+	e.tx.SendTickBatch(w.id, e.session[v], tick, e.rel[v], unrel)
 }
 
 func (w *fanWorker) addRecord(e *Engine, s int32) {

@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	recvBatch    = 32
-	sendBatchCap = 32
+	recvBatch    = 64
+	sendBatchCap = 64
 	sockBuf      = 32 << 20
 	pollMillis   = 25
 )
@@ -29,6 +29,11 @@ type txBatch struct {
 	addrs []unix.RawSockaddrInet4
 	n     int // datagrams queued
 	used  int // bytes used in data
+	// Send pressure, observable without allocating: datagrams the kernel
+	// refused (they are this tick's data; reliable ones are resent) and
+	// sendmmsg calls that returned an error.
+	dropped atomic.Uint64
+	errs    atomic.Uint64
 }
 
 type linuxWorker struct {
@@ -223,14 +228,34 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 		if err == unix.EINTR {
 			continue
 		}
-		if err != nil || n <= 0 {
+		if err != nil {
+			b.errs.Add(1)
+			break
+		}
+		if n <= 0 {
 			break // kernel buffer full: this tick's copy is lost, reliable resends
 		}
 		done += n
 	}
+	if left := b.n - done; left > 0 {
+		b.dropped.Add(uint64(left))
+	}
 	b.n = 0
 	b.used = 0
 	b.data = b.data[:0]
+}
+
+// SendStats returns the datagrams the kernel refused and the sendmmsg errors
+// counted since start, summed over every worker and port.
+func (a *LinuxUDPAdapter) SendStats() (dropped, errs uint64) {
+	for w := range a.workers {
+		for s := range a.workers[w].batches {
+			b := &a.workers[w].batches[s]
+			dropped += b.dropped.Load()
+			errs += b.errs.Load()
+		}
+	}
+	return dropped, errs
 }
 
 // recvLoop reads one socket with recvmmsg until Close.

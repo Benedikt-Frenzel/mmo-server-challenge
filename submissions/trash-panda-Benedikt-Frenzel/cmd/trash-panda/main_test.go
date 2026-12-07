@@ -18,8 +18,8 @@ func TestParseConfigDefaultsAndEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig: %v", err)
 	}
-	if cfg.port != 7000 || cfg.seed != 42 || cfg.terrainPath != "terrain.txt" || cfg.maxPlayers != 65536 {
-		t.Errorf("defaults = %+v, want port 7000 seed 42 terrain.txt max 65536", cfg)
+	if cfg.port != 7000 || cfg.seed != 42 || cfg.terrainPath != "terrain.txt" || cfg.maxPlayers != 65536 || cfg.pprofAddr != "" {
+		t.Errorf("defaults = %+v, want port 7000 seed 42 terrain.txt max 65536 pprof off", cfg)
 	}
 
 	t.Setenv("PORT", "7100")
@@ -50,12 +50,12 @@ func TestParseConfigRejectsBadEnv(t *testing.T) {
 func TestParseConfigFlagsOverrideEnv(t *testing.T) {
 	t.Setenv("PORT", "not-a-number")
 	t.Setenv("HOTSPOT_SEED", "also-bad")
-	cfg, err := parseConfig([]string{"--port", "7200", "--seed", "7"})
+	cfg, err := parseConfig([]string{"--port", "7200", "--seed", "7", "--pprof", "localhost:6060"})
 	if err != nil {
 		t.Fatalf("explicit flags did not override bad env: %v", err)
 	}
-	if cfg.port != 7200 || cfg.seed != 7 {
-		t.Errorf("flags = port %d seed %d, want 7200 / 7", cfg.port, cfg.seed)
+	if cfg.port != 7200 || cfg.seed != 7 || cfg.pprofAddr != "localhost:6060" {
+		t.Errorf("flags = port %d seed %d pprof %q, want 7200 / 7 / localhost:6060", cfg.port, cfg.seed, cfg.pprofAddr)
 	}
 }
 

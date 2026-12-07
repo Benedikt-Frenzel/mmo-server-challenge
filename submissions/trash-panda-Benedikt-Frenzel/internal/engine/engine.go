@@ -146,8 +146,7 @@ type Engine struct {
 	tick      uint32
 	now       time.Time
 	rng       terrain.SplitMix64
-	hotX      float32
-	hotY      float32
+	hotspot   terrain.HotspotPath
 	hotPeriod uint32
 	nextID    uint32
 
@@ -170,8 +169,6 @@ type Engine struct {
 	names     []string
 	vis       [][]uint64 // sorted (id<<32 | slot), visible last tick
 	rel       [][]byte   // this tick's reliable frames
-	relArg    [][1][]byte
-	unrel     [][]byte
 	activePos []int32
 
 	slotOf   *slotTable
@@ -230,8 +227,6 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 		names:     make([]string, n),
 		vis:       make([][]uint64, n),
 		rel:       make([][]byte, n),
-		relArg:    make([][1][]byte, n),
-		unrel:     make([][]byte, n),
 		activePos: make([]int32, n),
 		slotOf:    newSlotTable(n),
 		free:      make([]int32, 0, n),
@@ -245,7 +240,7 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 	if rules != nil {
 		e.extScratch = make([]PlayerExt, n)
 	}
-	e.hotX, e.hotY = m.HotspotAt(cfg.HotspotSeed, 0)
+	e.hotspot = m.NewHotspotPath(cfg.HotspotSeed)
 	e.workers = make([]*fanWorker, cfg.Workers)
 	for i := range e.workers {
 		e.workers[i] = &fanWorker{
@@ -446,7 +441,8 @@ func (e *Engine) join(slot int32, payload []byte) {
 	e.active = append(e.active, slot)
 	e.activePos[slot] = int32(len(e.active) - 1)
 	e.rel[slot] = protocol.AppendWelcome(e.rel[slot], id, e.tick, x, y, e.names[slot])
-	e.rel[slot] = protocol.AppendHotspot(e.rel[slot], e.tick, e.hotX, e.hotY, hotspotRadius)
+	hx, hy := e.hotspot.At()
+	e.rel[slot] = protocol.AppendHotspot(e.rel[slot], e.tick, hx, hy, hotspotRadius)
 	if e.rules != nil {
 		p := e.playerExt(slot)
 		e.rules.OnPlayerJoin(e.tickCtx(), &p)
@@ -571,9 +567,10 @@ func (e *Engine) move() {
 
 func (e *Engine) jumpHotspot(period uint32) {
 	e.hotPeriod = period
-	e.hotX, e.hotY = e.m.HotspotAt(e.cfg.HotspotSeed, period)
+	e.hotspot.Advance()
+	x, y := e.hotspot.At()
 	for _, s := range e.active {
-		e.rel[s] = protocol.AppendHotspot(e.rel[s], e.tick, e.hotX, e.hotY, hotspotRadius)
+		e.rel[s] = protocol.AppendHotspot(e.rel[s], e.tick, x, y, hotspotRadius)
 	}
 }
 

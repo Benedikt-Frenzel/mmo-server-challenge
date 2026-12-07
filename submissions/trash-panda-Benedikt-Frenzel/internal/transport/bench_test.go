@@ -50,7 +50,7 @@ func BenchmarkInboundSteady(b *testing.B) {
 
 func BenchmarkSendTickBatchSteady(b *testing.B) {
 	c, sid, addr := newBenchCore()
-	rel := [][]byte{protocol.AppendMove(nil, 1, 0.5, -0.5)}
+	rel := protocol.AppendMove(nil, 1, 0.5, -0.5)
 	unrel := protocol.AppendState(nil, 1, make([]byte, 48*protocol.StateRecordSize))
 	ack, _ := protocol.AppendDataHeader(nil, sid, math.MaxUint32, 0, 1, 0, 1)
 	now := time.Now()
@@ -89,7 +89,7 @@ func TestHotPathZeroAlloc(t *testing.T) {
 		t.Fatalf("inbound: %v allocs/op", got)
 	}
 
-	rel := [][]byte{move}
+	rel := move
 	unrel := protocol.AppendState(nil, 1, make([]byte, 48*protocol.StateRecordSize))
 	ack, _ := protocol.AppendDataHeader(nil, sid, math.MaxUint32, 0, 1, 0, 1)
 	if got := testing.AllocsPerRun(100, func() {

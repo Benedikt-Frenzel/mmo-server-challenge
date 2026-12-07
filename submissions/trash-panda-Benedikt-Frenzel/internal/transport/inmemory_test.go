@@ -92,7 +92,7 @@ func TestReliableResendAndAck(t *testing.T) {
 	c.connect(t)
 
 	welcome := protocol.AppendWelcome(nil, 1, 0, 0, 0, "bob")
-	a.SendTickBatch(0, c.session, 1, [][]byte{welcome}, nil)
+	a.SendTickBatch(0, c.session, 1, welcome, nil)
 	sent := takeOwned(a)
 	if len(sent) != 1 {
 		t.Fatalf("tick 1 sent %d datagrams, want 1", len(sent))
@@ -165,6 +165,40 @@ func TestReliableOutOfOrder(t *testing.T) {
 	}
 }
 
+// TestOutOfOrderBounded checks that a huge gap can neither grow the ooo
+// buffer past maxOOO entries nor lose the in-order prefix once it closes.
+func TestOutOfOrderBounded(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	frame := func(seq uint32) []byte { return protocol.AppendMove(nil, seq, 1, 0) }
+	for seq := uint32(2); seq <= 101; seq++ { // 100 bodies ahead of the missing seq 1
+		c.sendData(t, 1, []uint32{seq}, [][]byte{frame(seq)}, nil)
+	}
+	sh := &a.shards[sessionSock(c.session)]
+	sh.mu.RLock()
+	s := sh.sessions[c.session]
+	sh.mu.RUnlock()
+	s.mu.Lock()
+	held, arena := len(s.ooo), cap(s.oooArena)
+	s.mu.Unlock()
+	if held != maxOOO {
+		t.Fatalf("held %d out-of-order bodies, want the %d cap", held, maxOOO)
+	}
+	if arena > maxOOO*protocol.RelMax {
+		t.Fatalf("ooo arena cap %d exceeds the %d bound", arena, maxOOO*protocol.RelMax)
+	}
+
+	// seq 1 closes the gap: it and the held run 2..maxOOO+1 arrive in order.
+	c.sendData(t, 1, []uint32{1}, [][]byte{frame(1)}, nil)
+	if evs := a.DrainInbound(nil); len(evs) != maxOOO+1 {
+		t.Fatalf("delivered %d events after the gap closed, want %d", len(evs), maxOOO+1)
+	}
+}
+
 func TestRelNextNeverDrops(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)
@@ -173,8 +207,12 @@ func TestRelNextNeverDrops(t *testing.T) {
 	a.DrainInbound(nil)
 
 	frame := func(id uint32) []byte { return protocol.AppendWelcome(nil, id, 0, 0, 0, "bob") }
-	send := func(tick uint32, rel ...[]byte) protocol.Data {
+	send := func(tick uint32, frames ...[]byte) protocol.Data {
 		t.Helper()
+		var rel []byte
+		for _, f := range frames {
+			rel = append(rel, f...)
+		}
 		tickEnd := protocol.AppendTickEnd(nil, tick, 0, 0, 0, 0, 0)
 		a.SendTickBatch(0, c.session, tick, rel, tickEnd)
 		sent := takeOwned(a)
@@ -213,7 +251,7 @@ func TestBacklogDrop(t *testing.T) {
 	var evs []InboundEvent
 	dropped := false
 	for i := 0; i < 450 && !dropped; i++ {
-		a.SendTickBatch(0, c.session, uint32(i+1), [][]byte{big}, nil)
+		a.SendTickBatch(0, c.session, uint32(i+1), big, nil)
 		evs = a.DrainInbound(evs[:0])
 		dropped = hasEvent(evs, EventDisconnect)
 	}
@@ -221,7 +259,7 @@ func TestBacklogDrop(t *testing.T) {
 		t.Fatal("512 KB unacked backlog did not disconnect the session")
 	}
 	// Further sends are ignored.
-	a.SendTickBatch(0, c.session, 999, [][]byte{big}, nil)
+	a.SendTickBatch(0, c.session, 999, big, nil)
 }
 
 func TestIdleTimeout(t *testing.T) {
@@ -448,11 +486,11 @@ func scriptedRun(t *testing.T) ([]evSummary, [][]byte) {
 	welcome := protocol.AppendWelcome(nil, 1, 0, 0, 0, "bob")
 	state := protocol.AppendState(nil, 1, protocol.AppendStateRecord(nil, 1, 1, 2, 0))
 	tickEnd := protocol.AppendTickEnd(nil, 1, 1, 1, 2, 0, 0)
-	a.SendTickBatch(0, c.session, 1, [][]byte{welcome}, append(state, tickEnd...))
+	a.SendTickBatch(0, c.session, 1, welcome, append(state, tickEnd...))
 	sent = append(sent, takeOwned(a)...)
 	a.SendTickBatch(0, c.session, 6, nil, tickEnd)
 	sent = append(sent, takeOwned(a)...)
-	a.SendTickBatch(1, c.session, 7, [][]byte{protocol.AppendInfo(nil, 1, "bob")}, nil)
+	a.SendTickBatch(1, c.session, 7, protocol.AppendInfo(nil, 1, "bob"), nil)
 	sent = append(sent, takeOwned(a)...)
 	evs = a.DrainInbound(evs)
 
@@ -556,9 +594,9 @@ func TestLargeReliableBurstKeepsTickEnd(t *testing.T) {
 	a.DrainInbound(nil)
 
 	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
-	rel := make([][]byte, 254)
-	for i := range rel {
-		rel[i] = big
+	rel := make([]byte, 0, 254*len(big))
+	for i := 0; i < 254; i++ {
+		rel = append(rel, big...)
 	}
 	var recs []byte
 	for i := 0; i < 300; i++ {
@@ -647,7 +685,7 @@ func TestDropSession(t *testing.T) {
 		t.Fatalf("DropSession reported %d events to the engine that asked", len(evs))
 	}
 	// The dropped session is gone for good.
-	a.SendTickBatch(0, c.session, 1, [][]byte{protocol.AppendMove(nil, 1, 1, 0)}, nil)
+	a.SendTickBatch(0, c.session, 1, protocol.AppendMove(nil, 1, 1, 0), nil)
 	if sent := takeOwned(a); len(sent) != 0 {
 		t.Fatalf("dropped session still sent %d datagrams", len(sent))
 	}

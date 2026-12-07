@@ -67,7 +67,7 @@ The server is structured into **five deep modules** separated by clean **seams**
 - **Interface (Seam):**
   - `Start(basePort int, onEvent func(InboundEvent)) error`
   - `DrainInbound(dst []InboundEvent) []InboundEvent` (lock-free or sharded ring-buffer drain called once per tick)
-  - `SendTickBatch(workerID int, sessionID uint32, tick uint32, relFrames [][]byte, unreliable []byte)` + `FlushWorker(workerID int)`
+  - `SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte)` + `FlushWorker(workerID int)`
   - `DropSession(sessionID uint32)`
 - **Adapters at this seam:**
   1. `LinuxUDPAdapter` (`recvmmsg` / `sendmmsg` on 16 sockets, production)
