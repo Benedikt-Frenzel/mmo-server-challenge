@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"trash-panda/internal/protocol"
@@ -186,6 +187,7 @@ type Engine struct {
 	inBuf []transport.InboundEvent
 
 	workers   []*fanWorker
+	fanCursor atomic.Int32 // shared work-stealing cursor into active
 	fanWG     sync.WaitGroup
 	poolWG    sync.WaitGroup
 	closeOnce sync.Once

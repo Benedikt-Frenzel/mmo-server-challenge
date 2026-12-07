@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -289,6 +290,76 @@ func stateHas(fs []gotFrame, id uint32) bool {
 	return false
 }
 
+// infoBeforeState reports whether the tick carried an INFO for id before its
+// first STATE record.
+func infoBeforeState(fs []gotFrame, id uint32) bool {
+	infoAt, stateAt := -1, -1
+	for i, f := range fs {
+		switch f.op {
+		case protocol.OpInfo:
+			if len(f.payload) >= 4 && binary.LittleEndian.Uint32(f.payload) == id {
+				infoAt = i
+			}
+		case protocol.OpState:
+			for _, got := range stateIDs(f.payload) {
+				if got == id && stateAt < 0 {
+					stateAt = i
+				}
+			}
+		}
+	}
+	return infoAt >= 0 && stateAt > infoAt
+}
+
+func leaveHas(fs []gotFrame, id uint32) bool {
+	for _, f := range fs {
+		if f.op != protocol.OpLeave {
+			continue
+		}
+		for _, got := range leaveIDs(f.payload) {
+			if got == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stepUntilLeave runs at most farEvery ticks and returns the frames of the
+// first tick that carries a LEAVE for id, plus how many ticks it took.
+func stepUntilLeave(h *harness, session, id uint32) ([]gotFrame, int, bool) {
+	h.t.Helper()
+	for i := 1; i <= farEvery; i++ {
+		if fs := framesFor(h.step(), session); leaveHas(fs, id) {
+			return fs, i, true
+		}
+	}
+	return nil, 0, false
+}
+
+// stepUntilInfo runs at most farEvery ticks and returns the frames of the
+// first tick that carries an INFO for id.
+func stepUntilInfo(h *harness, session, id uint32) ([]gotFrame, int, bool) {
+	h.t.Helper()
+	for i := 1; i <= farEvery; i++ {
+		fs := framesFor(h.step(), session)
+		for _, f := range fs {
+			if f.op == protocol.OpInfo && len(f.payload) >= 4 && binary.LittleEndian.Uint32(f.payload) == id {
+				return fs, i, true
+			}
+		}
+	}
+	return nil, 0, false
+}
+
+// stepOffCycle advances until the viewer's far-ring cycle is not due.
+func stepOffCycle(h *harness, viewer int32) {
+	h.t.Helper()
+	for (h.e.tick+h.e.id[viewer])%farEvery == 0 {
+		h.step()
+	}
+}
+
 func centre(c, r int) (float32, float32) {
 	return (float32(c) + 0.5) * terrain.CellSize, (float32(r) + 0.5) * terrain.CellSize
 }
@@ -495,24 +566,141 @@ func TestVisibilityFarStagger(t *testing.T) {
 	h.e.x[sa], h.e.y[sa] = 1000, 1000
 	h.e.x[sb], h.e.y[sb] = 1100, 1000 // 100 units: far ring
 
-	idB := h.e.id[sb]
+	idA, idB := h.e.id[sa], h.e.id[sb]
 	entry := -1
-	for i := 0; i < 9; i++ {
+	for i := 0; i < 12; i++ {
 		tick := h.e.tick
 		fs := framesFor(h.step(), a.session)
-		if entry < 0 {
-			if stateHas(fs, idB) {
+		// Far STATE rides the viewer's own 4-tick cycle, not the target's.
+		due := (tick+idA)%farEvery == 0
+		if got := stateHas(fs, idB); got != due {
+			t.Fatalf("tick %d (viewer id %d): far STATE sent = %v, want %v", tick, idA, got, due)
+		}
+		if due {
+			if entry < 0 {
 				entry = int(tick)
+				if !infoBeforeState(fs, idB) {
+					t.Fatalf("tick %d: far entry without INFO before STATE: %v", tick, opsOf(fs))
+				}
 			}
 			continue
 		}
-		due := (tick+idB)%farEvery == 0
-		if got := stateHas(fs, idB); got != due {
-			t.Fatalf("tick %d (id %d): far STATE sent = %v, want %v", tick, idB, got, due)
+		if countOp(fs, protocol.OpInfo) != 0 {
+			t.Fatalf("tick %d: INFO on an off-cycle far tick: %v", tick, opsOf(fs))
 		}
 	}
 	if entry < 0 {
 		t.Fatal("far player never entered view")
+	}
+}
+
+func TestVisibilityNearEntryOffCycle(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 9000, 9000 // far while we pick an off-cycle tick
+	idA, idB := h.e.id[sa], h.e.id[sb]
+
+	stepOffCycle(h, sa)
+	if (h.e.tick+idA)%farEvery == 0 {
+		t.Fatal("not an off-cycle tick")
+	}
+
+	h.e.x[sb], h.e.y[sb] = 1030, 1000 // 30 units: near
+	tick := h.e.tick
+	fs := framesFor(h.step(), a.session)
+	if (tick+idA)%farEvery == 0 {
+		t.Fatal("entry tick is a far cycle tick")
+	}
+	if !infoBeforeState(fs, idB) || !stateHas(fs, idB) {
+		t.Fatalf("off-cycle near entry without INFO before STATE: %v", opsOf(fs))
+	}
+	if !visHas(h.e.vis[sa], idB) {
+		t.Fatal("near entrant missing from vis")
+	}
+
+	// Near players stay on the 20 Hz lane across the cycle, with one INFO.
+	for i := 0; i < farEvery; i++ {
+		fs := framesFor(h.step(), a.session)
+		if !stateHas(fs, idB) {
+			t.Fatalf("tick %d: near player missing from STATE", h.e.tick-1)
+		}
+		if countOp(fs, protocol.OpInfo) != 0 {
+			t.Fatalf("tick %d: duplicate INFO for a visible near player", h.e.tick-1)
+		}
+	}
+}
+
+// TestVisibilitySlotReuseBetweenCycles disconnects a visible player on an
+// off-cycle tick and hands its slot to a new near player. The old id must
+// LEAVE within the cycle, the new one must precede its first STATE with INFO,
+// and the off-cycle entry must not be announced twice.
+func TestVisibilitySlotReuseBetweenCycles(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 1030, 1000
+	idA, idB := h.e.id[sa], h.e.id[sb]
+
+	h.step() // b near: visible every tick
+	if !visHas(h.e.vis[sa], idB) {
+		t.Fatal("near player not visible")
+	}
+
+	stepOffCycle(h, sa)
+	b.inject(protocol.AppendBye(nil, b.session))
+	fs := framesFor(h.step(), a.session)
+	if (h.e.tick-1+idA)%farEvery == 0 {
+		t.Fatal("disconnect tick is a cycle tick")
+	}
+	if stateHas(fs, idB) || leaveHas(fs, idB) {
+		t.Fatalf("disconnect on an off-cycle tick touched the old entry: %v", opsOf(fs))
+	}
+	if !visHas(h.e.vis[sa], idB) {
+		t.Fatal("old entry dropped before the cycle tick")
+	}
+
+	c := h.addClient()
+	jf := framesFor(h.join(c), a.session) // join tick at the spawn position
+	if got := h.slot(c); got != sb {
+		t.Fatalf("reused slot %d, want %d", got, sb)
+	}
+	idC := h.e.id[sb]
+	if stateHas(jf, idB) {
+		t.Fatal("stale STATE for the previous slot owner")
+	}
+	steps, left, entered := 1, leaveHas(jf, idB), false
+	h.e.x[sb], h.e.y[sb] = 1040, 1000 // near a
+	for steps < farEvery && !(left && entered) {
+		steps++
+		fs = framesFor(h.step(), a.session)
+		if stateHas(fs, idB) {
+			t.Fatal("stale STATE for the previous slot owner")
+		}
+		left = left || leaveHas(fs, idB)
+		if !entered && stateHas(fs, idC) {
+			entered = true
+			if !infoBeforeState(fs, idC) {
+				t.Fatalf("new slot owner entered without INFO before STATE: %v", opsOf(fs))
+			}
+		} else if entered && countOp(fs, protocol.OpInfo) != 0 {
+			t.Fatalf("duplicate INFO for the new slot owner: %v", opsOf(fs))
+		}
+	}
+	if !left || !entered {
+		t.Fatalf("after %d ticks: old left %v, new visible %v", steps, left, entered)
 	}
 }
 
@@ -528,46 +716,41 @@ func TestVisibilityLeaveBeyondAndDisconnect(t *testing.T) {
 	h.e.x[sa], h.e.y[sa] = 1000, 1000
 	h.e.x[sb], h.e.y[sb] = 1020, 1000
 
-	idB := h.e.id[sb]
+	idA, idB := h.e.id[sa], h.e.id[sb]
 	h.step() // enter view
 
-	// Beyond the 155-unit keep radius: LEAVE.
+	// Beyond the 155-unit keep radius: LEAVE on each viewer's cycle tick,
+	// within farEvery ticks, and never a stale STATE in between.
 	h.e.x[sb] = 1200
-	stepFrames := h.step()
-	fs := framesFor(stepFrames, a.session)
-	leave, ok := findOp(fs, protocol.OpLeave)
-	if !ok {
-		t.Fatalf("no LEAVE after moving beyond 155: %v", opsOf(fs))
+	leftA, leftB := false, false
+	for i := 0; i < farEvery; i++ {
+		fs := h.step()
+		fa, fb := framesFor(fs, a.session), framesFor(fs, b.session)
+		if stateHas(fa, idB) || stateHas(fb, idA) {
+			t.Fatalf("tick %d: stale STATE at distance 200", h.e.tick-1)
+		}
+		leftA = leftA || leaveHas(fa, idB)
+		leftB = leftB || leaveHas(fb, idA)
 	}
-	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idB {
-		t.Fatalf("LEAVE ids = %v, want [%d]", ids, idB)
+	if !leftA || !leftB {
+		t.Fatalf("LEAVE not sent within %d ticks: viewer a %v, viewer b %v", farEvery, leftA, leftB)
 	}
-	// The other direction too, with an odd player id (id bit 0 set): the
-	// generation stamp must still tell "was visible" from "kept".
-	idA := h.e.id[sa]
-	fs = framesFor(stepFrames, b.session)
-	leave, ok = findOp(fs, protocol.OpLeave)
-	if !ok {
-		t.Fatalf("no LEAVE for odd id %d: %v", idA, opsOf(fs))
-	}
-	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idA {
-		t.Fatalf("odd-id LEAVE ids = %v, want [%d]", ids, idA)
+	if visHas(h.e.vis[sa], idB) || visHas(h.e.vis[sb], idA) {
+		t.Fatal("vis still holds a player beyond 155")
 	}
 
-	// Back in view, then disconnect: LEAVE again.
+	// Back in view, then disconnect: LEAVE again within the cycle.
 	h.e.x[sb] = 1020
 	h.step()
 	b.inject(protocol.AppendBye(nil, b.session))
-	fs = framesFor(h.step(), a.session)
-	leave, ok = findOp(fs, protocol.OpLeave)
-	if !ok {
-		t.Fatalf("no LEAVE on disconnect: %v", opsOf(fs))
-	}
-	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idB {
-		t.Fatalf("disconnect LEAVE ids = %v, want [%d]", ids, idB)
-	}
+	first := framesFor(h.step(), a.session)
 	if _, ok := h.e.slotOf.get(b.session); ok {
 		t.Fatal("disconnected session still mapped")
+	}
+	if !leaveHas(first, idB) {
+		if _, _, ok := stepUntilLeave(h, a.session, idB); !ok {
+			t.Fatalf("no LEAVE on disconnect within %d ticks", farEvery)
+		}
 	}
 }
 
@@ -1127,34 +1310,49 @@ func TestVisibilityHysteresis(t *testing.T) {
 	idB := h.e.id[sb]
 
 	h.e.x[sb], h.e.y[sb] = 1152, 1000 // 152 units: outside the entry radius
-	fs := framesFor(h.step(), a.session)
-	if stateHas(fs, idB) || countOp(fs, protocol.OpInfo) != 0 || visHas(h.e.vis[sa], idB) {
-		t.Fatal("entered view at 152 units (entry radius is 150)")
+	for i := 0; i < farEvery; i++ {
+		fs := framesFor(h.step(), a.session)
+		if stateHas(fs, idB) || countOp(fs, protocol.OpInfo) != 0 || visHas(h.e.vis[sa], idB) {
+			t.Fatal("entered view at 152 units (entry radius is 150)")
+		}
 	}
 
-	h.e.x[sb] = 1148 // 148 units: enters
-	fs = framesFor(h.step(), a.session)
-	if !visHas(h.e.vis[sa], idB) || countOp(fs, protocol.OpInfo) != 1 {
-		t.Fatal("did not enter view at 148 units")
+	h.e.x[sb] = 1148 // 148 units: enters on the viewer's cycle tick
+	fs, _, ok := stepUntilInfo(h, a.session, idB)
+	if !ok {
+		t.Fatal("did not enter view at 148 units within the cycle")
+	}
+	if !visHas(h.e.vis[sa], idB) || !infoBeforeState(fs, idB) {
+		t.Fatalf("entry at 148 units without INFO before STATE: %v", opsOf(fs))
 	}
 
-	h.e.x[sb] = 1152 // 152 units: inside the 155 keep radius, stays
-	h.step()
-	if !visHas(h.e.vis[sa], idB) {
-		t.Fatal("dropped at 152 units after being visible (no hysteresis)")
+	h.e.x[sb] = 1152 // inside the 155 keep radius, stays over a full cycle
+	for i := 0; i < farEvery; i++ {
+		tick := h.e.tick
+		fs := framesFor(h.step(), a.session)
+		if !visHas(h.e.vis[sa], idB) {
+			t.Fatal("dropped at 152 units after being visible (no hysteresis)")
+		}
+		if stateHas(fs, idB) != ((tick+h.e.id[sa])%farEvery == 0) {
+			t.Fatalf("tick %d: far STATE rhythm off inside hysteresis", tick)
+		}
 	}
 
-	h.e.x[sb] = 1200 // beyond 155: LEAVE
-	fs = framesFor(h.step(), a.session)
-	if _, ok := findOp(fs, protocol.OpLeave); !ok || visHas(h.e.vis[sa], idB) {
-		t.Fatal("no LEAVE beyond 155 units")
+	h.e.x[sb] = 1200 // beyond 155: LEAVE within the cycle
+	if _, _, ok := stepUntilLeave(h, a.session, idB); !ok {
+		t.Fatalf("no LEAVE beyond 155 units within %d ticks", farEvery)
+	}
+	if visHas(h.e.vis[sa], idB) {
+		t.Fatal("vis still holds a player beyond 155")
 	}
 
-	h.e.x[sb] = 1148 // re-entry sends INFO again
-	fs = framesFor(h.step(), a.session)
-	info, ok := findOp(fs, protocol.OpInfo)
-	if !ok || binary.LittleEndian.Uint32(info.payload) != idB {
-		t.Fatalf("no INFO on re-entry: %v", opsOf(fs))
+	h.e.x[sb] = 1148 // re-entry sends INFO again, before STATE
+	fs, _, ok = stepUntilInfo(h, a.session, idB)
+	if !ok {
+		t.Fatal("no INFO on re-entry within the cycle")
+	}
+	if !infoBeforeState(fs, idB) {
+		t.Fatalf("re-entry INFO not before STATE: %v", opsOf(fs))
 	}
 }
 
@@ -1249,32 +1447,63 @@ func TestCloseIdempotent(t *testing.T) {
 	h.e.Close()
 }
 
-type socketOwnerTransport struct {
+type fanoutCoverageTransport struct {
 	*transport.InMemoryAdapter
-	t       *testing.T
-	workers int
+	t    *testing.T
+	mu   sync.Mutex
+	last map[uint32]uint32 // session -> tick it last got a snapshot for
+	per  map[uint32]int    // tick -> snapshots sent
 }
 
-func (tx socketOwnerTransport) SendTickBatch(worker int, session, tick uint32, rel, unrel []byte) {
-	sock := int(session & (transport.MaxPorts - 1))
-	if want := sock % tx.workers; worker != want {
-		tx.t.Errorf("socket %d sent by worker %d, want worker %d", sock, worker, want)
+func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint32, rel, unrel []byte) {
+	tx.mu.Lock()
+	if lt, ok := tx.last[session]; ok && lt == tick {
+		tx.t.Errorf("session %d got two snapshots on tick %d", session, tick)
 	}
+	tx.last[session] = tick
+	tx.per[tick]++
+	tx.mu.Unlock()
 	tx.InMemoryAdapter.SendTickBatch(worker, session, tick, rel, unrel)
 }
 
-func TestFanoutSocketOwnership(t *testing.T) {
+// TestFanoutWorkStealing checks the dynamic chunk cursor: every active player
+// gets exactly one snapshot per tick (no block skipped or handled twice), and
+// the whole fan-out runs under -race.
+func TestFanoutWorkStealing(t *testing.T) {
 	const workers = 3
 	h := newHarnessWorkers(t, workers)
 	defer h.e.Close()
-	h.e.tx = socketOwnerTransport{h.a, t, workers}
+	tx := &fanoutCoverageTransport{
+		InMemoryAdapter: h.a, t: t,
+		last: make(map[uint32]uint32), per: make(map[uint32]int),
+	}
+	h.e.tx = tx
 	for range transport.MaxPorts * 2 {
 		h.addClient().send(protocol.AppendHelloFrame(nil, "panda"))
 	}
 	h.step()
-	h.step()
 	if len(h.e.active) != transport.MaxPorts*2 {
 		t.Fatalf("joined %d players, want %d", len(h.e.active), transport.MaxPorts*2)
+	}
+	// Stack everyone on one hotspot so a static socket split would unbalance.
+	for _, s := range h.e.active {
+		h.e.x[s], h.e.y[s] = 2000+float32(s%16)*5, 2000+float32(s/16)*5
+	}
+	for i := 0; i < 4; i++ {
+		tick := h.e.tick
+		h.step()
+		tx.mu.Lock()
+		if got, want := tx.per[tick], len(h.e.active); got != want {
+			tx.mu.Unlock()
+			t.Fatalf("tick %d: %d snapshots, want %d (block missed or split)", tick, got, want)
+		}
+		for _, c := range h.clients {
+			if _, ok := h.e.slotOf.get(c.session); ok && tx.last[c.session] != tick {
+				tx.mu.Unlock()
+				t.Fatalf("tick %d: session %d got no snapshot", tick, c.session)
+			}
+		}
+		tx.mu.Unlock()
 	}
 }
 
