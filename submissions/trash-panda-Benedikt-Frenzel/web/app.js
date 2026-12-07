@@ -23,8 +23,6 @@ function hash2(x, y, s = 0) {
   h = Math.imul(h ^ (h >>> 13), 1274126177);
   return (h ^ (h >>> 16)) >>> 0;
 }
-const h01 = (x, y, s) => hash2(x, y, s) / 4294967296;
-const wrapPi = (a) => ((a + Math.PI) % TAU + TAU) % TAU - Math.PI;
 
 function rr(g, x, y, w, h, r) {
   r = Math.min(r, w / 2, h / 2);
@@ -52,16 +50,6 @@ function fitText(g, text, maxW) {
   while (s.length > 1 && g.measureText(s + '…').width > maxW) s = s.slice(0, -1);
   return s + '…';
 }
-function mulberry32(a) {
-  a = a >>> 0;
-  return () => {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 // ------------------------------------------------------------------ codec
 // Little-endian frames: u16 len (opcode + payload), u8 opcode, payload.
@@ -74,17 +62,16 @@ class Writer {
   i8(v) { this.b.push(v & 255); return this; }
   u16(v) { this.b.push(v & 255, (v >> 8) & 255); return this; }
   u32(v) { this.b.push(v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >>> 24) & 255); return this; }
-  u64(v) { const hi = Math.floor(v / 4294967296); return this.u32(v >>> 0).u32(hi >>> 0); }
   f32(v) {
     const dv = new DataView(new ArrayBuffer(4));
     dv.setFloat32(0, v, true);
     for (let i = 0; i < 4; i++) this.b.push(dv.getUint8(i));
     return this;
   }
-  str(s) {
+  str(s, max = 255) {
     let bytes = enc.encode(String(s));
-    if (bytes.length > 255) {
-      let n = 255;
+    if (bytes.length > max) {
+      let n = max;
       while (n > 0 && (bytes[n] & 0xc0) === 0x80) n--;
       bytes = bytes.slice(0, n);
     }
@@ -98,7 +85,7 @@ class Writer {
 }
 
 class Reader {
-  constructor(dv, p, end) { this.dv = dv; this.p = p; this.end = end; }
+  constructor(dv, p) { this.dv = dv; this.p = p; }
   u8() { return this.dv.getUint8(this.p++); }
   i8() { return this.dv.getInt8(this.p++); }
   u16() { const v = this.dv.getUint16(this.p, true); this.p += 2; return v; }
@@ -161,47 +148,47 @@ function generateCity(seed) {
   }
   for (const c of [50, 150, 250, 350]) for (const r of [50, 150, 250, 350]) cells[at(c, r)] = 4;
 
+  return { cells, ...placeLandmarks(cells), free: 3, hot: 1 };
+}
+
+// PlaceLandmarks is a port of internal/terrain/generate.go: landmarks derive
+// from the cells alone, so a terrain.txt loaded over HTTP gets the same
+// Hideouts and Dumpsters as the server's generated map.
+function placeLandmarks(cells) {
   const park = [], alley = [], sewer = [], roof = [];
   for (let i = 0; i < cells.length; i++) {
-    const m = cells[i];
-    if (m & 2) park.push(i);
-    else if (m === 1) alley.push(i);
-    else if (m & 4) sewer.push(i);
-    else if (m === 8) roof.push(i);
+    const c = cells[i];
+    if (c & 2) park.push(i);
+    else if (c === 1) alley.push(i);
+    else if (c & 4) sewer.push(i);
+    else if (c === 8) roof.push(i);
   }
-  const pick = (cands, k) => {
-    for (let i = 0; i < k; i++) {
-      const j = i + rng.below(cands.length - i);
-      [cands[i], cands[j]] = [cands[j], cands[i]];
-    }
-    return cands.slice(0, k);
-  };
   const landmark = (i, layer) => ({ x: (i % GRID + 0.5) * CELL, y: ((i / GRID) | 0) * CELL + CELL / 2, layer });
   const dumpsters = [];
-  for (const i of pick(park, 10)) dumpsters.push(landmark(i, 1));
-  for (const i of pick(alley, 10)) dumpsters.push(landmark(i, 0));
-  for (const i of pick(sewer, 10)) dumpsters.push(landmark(i, 2));
-  for (const i of pick(roof, 10)) dumpsters.push(landmark(i, 3));
+  const add = (cands, k, layer) => {
+    const n = Math.min(k, cands.length);
+    for (let i = 0; i < n; i++) dumpsters.push(landmark(cands[Math.floor(i * cands.length / n)], layer));
+  };
+  add(park, 10, 1);
+  add(alley, 10, 0);
+  add(sewer, 10, 2);
+  add(roof, 10, 3);
 
-  const districts = [...Array(16).keys()];
   const used = new Set(dumpsters.map((d) => ((d.y / CELL) | 0) * GRID + ((d.x / CELL) | 0)));
   const hideouts = [];
-  for (const d of pick(districts, 10)) {
-    const dx = d % 4, dy = (d / 4) | 0;
+  for (let i = 0; i < 10; i++) {
+    const d = Math.floor(i * 16 / 10);
+    const ox = (d % 4) * 100, oy = ((d / 4) | 0) * 100;
     let cell = -1;
-    for (let tries = 0; tries < 1000 && cell < 0; tries++) {
-      const c = dx * 100 + rng.below(100), r = dy * 100 + rng.below(100), i = at(c, r);
-      if ((cells[i] & 1) && !used.has(i)) cell = i;
+    for (let k = 0; k < 100 * 100 && cell < 0; k++) {
+      const c = ox + (45 + k) % 100;
+      const r = oy + (45 + Math.floor(k / 100)) % 100;
+      const idx = r * GRID + c;
+      if ((cells[idx] & 1) && !used.has(idx)) { cell = idx; used.add(idx); }
     }
-    for (let c = dx * 100; c < (dx + 1) * 100 && cell < 0; c++)
-      for (let r = dy * 100; r < (dy + 1) * 100 && cell < 0; r++) {
-        const i = at(c, r);
-        if ((cells[i] & 1) && !used.has(i)) cell = i;
-      }
-    hideouts.push(landmark(cell, 0));
-    used.add(cell);
+    if (cell >= 0) hideouts.push(landmark(cell, 0));
   }
-  return { cells, hideouts, dumpsters, free: 3, hot: 1 };
+  return { hideouts, dumpsters };
 }
 
 // --------------------------------------------------------------- world map
@@ -242,6 +229,7 @@ function parseTerrain(text) {
 }
 function adoptMap(m) {
   map = m;
+  landmarks = placeLandmarks(m.cells);
   chunkCache.clear();
   buildMiniBase();
 }
@@ -332,6 +320,15 @@ const sfx = {
   click() { tone(700, 0.05, { type: 'triangle', vol: 0.06 }); },
   pizza() { tone(660, 0.1, { type: 'triangle', vol: 0.1 }); tone(880, 0.12, { type: 'triangle', vol: 0.1, at: 0.1 }); },
 };
+// Remote events can arrive from hundreds of bots at once; one play per sound
+// per 200 ms keeps the Pizza Truck crowd from turning into an air-raid siren.
+const sfxGate = {};
+function remoteSfx(name) {
+  const now = performance.now();
+  if (sfxGate[name] && now - sfxGate[name] < 200) return;
+  sfxGate[name] = now;
+  if (sfx[name]) sfx[name]();
+}
 function setMuted(m) {
   audio.muted = m;
   localStorage.setItem('tp.muted', m ? '1' : '0');
@@ -378,15 +375,14 @@ const profile = { caps: 0, unlocked: 3, owned: 0, equipped: 0, got: false };
 const hotspot = { x: WORLD / 2, y: WORLD / 2, r: 200, has: false, tick: 0 };
 let density = new Uint8Array(256);
 let online = 0;
-let densityTick = 0;
 const keys = new Set();
 let dir = [0, 0];
 let moveSeq = 0, useSeq = 0, layerSeq = 0;
 let mouseWorld = null;
 let touchDir = null;
-let joined = false;
 let lastBalance = 0;
 let splatKind = 0;
+let splatReady = 0;
 
 // -------------------------------------------------------------------- net
 const net = { ws: null, status: 'connecting', name: '', tries: 0, wanted: false, rx: new Uint8Array(0) };
@@ -418,6 +414,7 @@ function connect(name) {
 function openSocket() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const host = location.host || 'localhost:8080';
+  net.rx = new Uint8Array(0);
   setStatus('connecting');
   let ws;
   try { ws = new WebSocket(`${proto}://${host}/ws`); } catch { scheduleReconnect(); return; }
@@ -463,7 +460,7 @@ function feed(chunk) {
     if (len === 0) { p += 2; continue; }
     if (buf.length - p - 2 < len) break;
     const op = buf[p + 2];
-    try { handle(op, new Reader(dv, p + 3, p + 2 + len)); } catch (err) { console.warn('bad frame', op.toString(16), err); }
+    try { handle(op, new Reader(dv, p + 3)); } catch (err) { console.warn('bad frame', op.toString(16), err); }
     p += 2 + len;
   }
   net.rx = buf.slice(p);
@@ -510,7 +507,6 @@ function handle(op, r) {
       $('#caps').textContent = '0';
       $('#balance').textContent = '0';
       cam.x = me.x; cam.y = me.y;
-      joined = true;
       sys(`You're in the city as <b>${esc(me.name)}</b>.`);
       toast(`Welcome, <b>${esc(me.name)}</b>!`);
       sfx.chirp();
@@ -608,7 +604,7 @@ function handle(op, r) {
       const from = r.u32(), x = r.f32(), y = r.f32(), dx = r.i8(), dy = r.i8(), kind = r.u8();
       const len = Math.hypot(dx, dy) || 1;
       if (from !== me.id) spawnSplat(x, y, (dx / len) * 170, (dy / len) * 170, kind);
-      if (dist(x, y, me.rx, me.ry) < 900) sfx.splat();
+      if (dist(x, y, me.rx, me.ry) < 900) remoteSfx('splat');
       break;
     }
     case S.CHAT_EVT: {
@@ -617,11 +613,11 @@ function handle(op, r) {
       const name = from === me.id ? me.name : (who && who.name) || 'raccoon';
       if (who) { who.chat = text; who.chatUntil = performance.now() + 6000; }
       feedLine(name, text, from === me.id);
-      sfx.chirp();
+      remoteSfx('chirp');
       break;
     }
     case S.HEATMAP: {
-      densityTick = r.u32();
+      r.u32();
       online = 0;
       for (let i = 0; i < 256; i++) { density[i] = r.u8(); online += density[i]; }
       $('#online').textContent = fmt(online);
@@ -656,9 +652,9 @@ function applyState(id, x, y, flags, now) {
 function onEmote(e, emote) {
   const near = dist(e.x, e.y, me.rx, me.ry) < 900;
   if (!near) return;
-  if (emote === 3) sfx.screech();
-  else if (emote === 5) { sfx.win(); burst(e.x, e.y - 20, '#ffc94a', 12); }
-  else if (emote === 2) sfx.clank();
+  if (emote === 3) remoteSfx('screech');
+  else if (emote === 5) { remoteSfx('win'); burst(e.x, e.y - 20, '#ffc94a', 12); }
+  else if (emote === 2) remoteSfx('clank');
 }
 
 // ------------------------------------------------------------------ input
@@ -834,12 +830,14 @@ function switchLayer(layer) {
   send(new Writer(C.LAYER).u32(++layerSeq).u8(layer).bytes());
 }
 function throwSplat() {
-  if (!me.id) return;
+  if (!me.id || performance.now() < splatReady) return;
+  splatReady = performance.now() + 1500;
   const aim = mouseWorld || [me.rx + me.face * 200, me.ry];
   let dx = aim[0] - me.rx, dy = aim[1] - me.ry;
   const l = Math.hypot(dx, dy) || 1;
   dx = Math.round((dx / l) * 100);
   dy = Math.round((dy / l) * 100);
+  if (!dx && !dy) dx = me.face * 100;
   const kind = splatKind;
   splatKind = (splatKind + 1) % 3;
   send(new Writer(C.SPLAT_THROW).i8(dx).i8(dy).u8(kind).bytes());
@@ -859,102 +857,113 @@ function localEmote(v, ms) {
   me.emoteUntil = performance.now() + ms;
 }
 function sendChat(text) {
-  text = text.trim();
+  text = String(text).replace(/[\x00-\x1f\x7f]/g, '').trim();
   if (!text || !me.id) return;
-  send(new Writer(C.CHAT).str(text.slice(0, 120)).bytes());
+  send(new Writer(C.CHAT).str(text, 120).bytes());
 }
 
 // ------------------------------------------------------------- dumpster UI
+// The server derives three stage targets from the attempt seed with
+// SplitMix64: targets[i] = i*90 + 15 + rng.below(60), each with a ±8 tick
+// window (internal/game/game.go pryWheel). One 90-tick wheel turn per stage.
+const PRY_STAGE = 90, PRY_WINDOW = 8;
 const dump = {
-  open: false, id: 0, seed: 0, practice: false, waiting: false, done: false,
-  start: 0, stage: 0, presses: [], needle0: [0, 0, 0], offset: [0, 0, 0],
-  speed: [0, 0, 0], arc: [0, 0, 0], flashUntil: 0, flashGood: true, result: '',
+  open: false, id: 0, seed: 0, practice: false, waiting: false, done: false, pending: false,
+  start: 0, stage: 0, presses: [], targets: [0, 0, 0], lastPress: -1, pendingAt: 0,
+  flashUntil: 0, flashGood: true, result: '',
 };
+function pryTargets(seed) {
+  const rng = new SplitMix64(seed >>> 0);
+  return [0, 1, 2].map((i) => i * PRY_STAGE + 15 + rng.below(60));
+}
 function startDumpster(id) {
   if (dump.open) return;
   keys.clear();
   updateDir();
   Object.assign(dump, {
-    open: true, id, seed: 0, practice: false, waiting: true, done: false,
-    start: performance.now(), stage: 0, presses: [], result: '', flashUntil: 0,
+    open: true, id, seed: 0, practice: false, waiting: true, done: false, pending: false,
+    start: performance.now(), stage: 0, presses: [], lastPress: -1, result: '', flashUntil: 0,
   });
   send(new Writer(C.DUMPSTER_START).u8(id).bytes());
-  initWheel((Math.random() * 4294967296) >>> 0);
   $('#dump-sub').textContent = 'Rattling the lid…';
   $('#dumpster').classList.remove('hidden');
   drawStages();
   sfx.clank();
 }
-function initWheel(seed) {
-  const rnd = mulberry32(seed);
-  for (let s = 0; s < 3; s++) {
-    dump.offset[s] = rnd() * TAU;
-    dump.needle0[s] = rnd() * TAU;
-    dump.speed[s] = 2.5 + s * 0.6 + rnd() * 0.8;
-    dump.arc[s] = 1.2 - s * 0.26;
-  }
+function armWheel(seed, practice) {
+  dump.seed = seed >>> 0;
+  dump.waiting = false;
+  dump.practice = practice;
+  dump.start = performance.now();
+  dump.stage = 0;
+  dump.presses = [];
+  dump.lastPress = -1;
+  dump.targets = pryTargets(dump.seed);
 }
 function adoptSeed(seed) {
   if (dump.done) return;
-  dump.seed = seed >>> 0;
-  dump.waiting = false;
-  dump.practice = false;
-  dump.start = performance.now();
-  dump.stage = 0;
-  dump.presses = [];
-  initWheel(dump.seed);
+  armWheel(seed, false);
   $('#dump-sub').textContent = 'Lid-prying wheel armed';
 }
 function startPractice() {
-  dump.waiting = false;
-  dump.practice = true;
-  dump.seed = hash2(dump.id, Date.now() & 0xffff, 7);
-  dump.start = performance.now();
-  dump.stage = 0;
-  dump.presses = [];
-  initWheel(dump.seed);
-  $('#dump-sub').textContent = 'Practice pry - the ledger is offline';
+  armWheel(hash2(dump.id, Date.now() & 0xffff, 7), true);
+  $('#dump-sub').textContent = 'Practice pry - no caps at stake';
 }
-const needleAt = (stage, tick) => (dump.needle0[stage] + (tick / 60) * dump.speed[stage]) % TAU;
+const dumpTick = () => Math.floor(((performance.now() - dump.start) / 1000) * 60);
 function dumpPress() {
-  if (!dump.open || dump.waiting || dump.done) return;
-  const tick = Math.floor(((performance.now() - dump.start) / 1000) * 60);
-  if (tick > 300) return finishDumpster(false);
+  if (!dump.open || dump.waiting || dump.done || dump.pending) return;
+  const tick = dumpTick();
+  if (tick === dump.lastPress) return; // one press per 60 Hz tick
+  dump.lastPress = tick;
+  if (tick > dump.targets[dump.stage] + PRY_WINDOW || tick > 300) return dumpFail();
   dump.presses.push(tick);
-  const a = needleAt(dump.stage, tick);
-  const d = Math.abs(wrapPi(a - dump.offset[dump.stage]));
-  if (d <= dump.arc[dump.stage] / 2) {
+  if (Math.abs(tick - dump.targets[dump.stage]) <= PRY_WINDOW) {
     dump.stage++;
     dump.flashUntil = performance.now() + 260;
     dump.flashGood = true;
     sfx.clank();
-    if (dump.stage >= 3) finishDumpster(true);
+    if (dump.stage >= 3) return dumpSend();
   } else {
     dump.flashUntil = performance.now() + 700;
     dump.flashGood = false;
-    sfx.bark();
-    finishDumpster(false);
+    return dumpFail();
   }
   drawStages();
 }
-function finishDumpster(win) {
-  if (dump.done) return;
-  dump.done = true;
-  dump.result = win ? 'win' : 'fail';
+function sendFinish() {
   const w = new Writer(C.DUMPSTER_FINISH).u8(dump.id).u16(dump.presses.length);
   for (const p of dump.presses) w.u16(p);
   send(w.bytes());
-  if (win) {
+}
+function dumpFail() {
+  if (dump.done) return;
+  dump.done = true;
+  dump.result = 'fail';
+  $('#dump-sub').textContent = 'The watchdog woke up…';
+  sfx.bark();
+  if (!dump.practice) sendFinish();
+  setTimeout(() => { if (dump.open) closeDumpster(); }, 1700);
+}
+function dumpSend() {
+  // Three hits. Practice never talks to the server; a real attempt waits for
+  // DUMPSTER_RES(kind=1) before anything is celebrated.
+  if (dump.practice) {
+    dump.done = true;
+    dump.result = 'win';
+    $('#dump-sub').textContent = 'Lid popped! (practice)';
     sfx.win();
-    $('#dump-sub').textContent = dump.practice ? 'Lid popped! (practice)' : 'Lid popped!';
     burst(me.rx, me.ry - 10, '#ffc94a', 30);
-  } else {
-    $('#dump-sub').textContent = 'The watchdog woke up…';
+    setTimeout(() => { if (dump.open) closeDumpster(); }, 1500);
+    return;
   }
-  setTimeout(() => { if (dump.open) closeDumpster(); }, win ? 1500 : 1900);
+  dump.pending = true;
+  dump.pendingAt = performance.now();
+  sendFinish();
+  $('#dump-sub').textContent = 'Prying the lid…';
 }
 function closeDumpster() {
   dump.open = false;
+  dump.pending = false;
   $('#dumpster').classList.add('hidden');
 }
 function onDumpsterRes(kind, id, val, hat) {
@@ -963,10 +972,24 @@ function onDumpsterRes(kind, id, val, hat) {
     return;
   }
   if (kind === 1) {
+    if (dump.open && dump.pending) {
+      dump.pending = false;
+      dump.done = true;
+      dump.result = 'win';
+      $('#dump-sub').textContent = 'Lid popped!';
+      burst(me.rx, me.ry - 10, '#ffc94a', 30);
+      setTimeout(() => { if (dump.open) closeDumpster(); }, 1500);
+    }
     toast(`Gold Dumpster: <b>+${fmt(val)} Caps</b>${hat ? ` and a <b>${HATS[hat] ? HATS[hat].name : 'hat'}</b>!` : ''}`, 'legendary');
     if (hat === 7) sfx.gong(); else sfx.win();
-    burst(me.rx, me.ry - 10, '#ffc94a', 30);
   } else if (kind === 2) {
+    if (dump.open && dump.pending) {
+      dump.pending = false;
+      dump.done = true;
+      dump.result = 'fail';
+      $('#dump-sub').textContent = 'The watchdog caught you';
+      setTimeout(() => { if (dump.open) closeDumpster(); }, 1200);
+    }
     toast('The watchdog caught you - no caps.', 'bad');
     sfx.bark();
   }
@@ -996,17 +1019,19 @@ function drawDumpsterWheel(now) {
     g.fillText('Rattling the lid…', cx, cy + 6);
     return;
   }
+  const tick = Math.max(0, ((now - dump.start) / 1000) * 60);
   const stage = Math.min(dump.stage, 2);
-  const arc = dump.arc[stage], off = dump.offset[stage];
+  const target = dump.targets[stage];
+  const arcC = ((target % PRY_STAGE) / PRY_STAGE) * TAU;
+  const arcHalf = (PRY_WINDOW / PRY_STAGE) * TAU;
   g.strokeStyle = '#a7e85f';
   g.shadowColor = '#a7e85f';
   g.shadowBlur = 16;
   g.lineWidth = 16; g.lineCap = 'butt';
-  g.beginPath(); g.arc(cx, cy, 150, off - arc / 2, off + arc / 2); g.stroke();
+  g.beginPath(); g.arc(cx, cy, 150, arcC - arcHalf, arcC + arcHalf); g.stroke();
   g.shadowBlur = 0;
 
-  const tick = Math.max(0, ((now - dump.start) / 1000) * 60);
-  const a = needleAt(stage, tick);
+  const a = ((tick % PRY_STAGE) / PRY_STAGE) * TAU;
   g.strokeStyle = '#ff5f8a'; g.lineWidth = 5; g.lineCap = 'round';
   g.beginPath(); g.moveTo(cx + Math.cos(a) * 26, cy + Math.sin(a) * 26); g.lineTo(cx + Math.cos(a) * 140, cy + Math.sin(a) * 140); g.stroke();
   g.fillStyle = '#fff7e6'; g.beginPath(); g.arc(cx, cy, 15, 0, TAU); g.fill();
@@ -1066,10 +1091,10 @@ function passRow(id, name, price, cls, desc) {
 function hatCard(i) {
   const owned = (profile.owned >> i) & 1;
   const eq = profile.equipped === i;
-  return `<button class="hat ${owned ? 'owned' : ''} ${eq ? 'eq' : ''}" data-buy="${owned ? `2:${i}` : `1:${i}`}">
+  return `<button class="hat ${owned ? 'owned' : ''} ${eq ? 'eq' : ''}" data-buy="${owned ? `2:${eq ? 0 : i}` : `1:${i}`}">
     <canvas class="hat-preview" data-hat="${i}" width="144" height="144"></canvas>
     <b>${HATS[i].name}</b>
-    <em>${eq ? 'Equipped' : owned ? 'Equip' : `${fmt(HATS[i].price)} caps`}</em>
+    <em>${eq ? 'Unequip' : owned ? 'Equip' : `${fmt(HATS[i].price)} caps`}</em>
   </button>`;
 }
 function renderShop() {
@@ -1085,7 +1110,7 @@ function renderShop() {
     ${passRow(3, 'Trash Glider', 600, 'roof', 'Launch off ramps onto the rooftops.')}
     <div class="shop-h">Hats</div>
     <div class="hat-grid">${[1, 2, 3, 4, 5, 6, 7].map(hatCard).join('')}</div>
-    <p class="shop-note">${p.got ? 'Buy, then tap again to equip. Your hat shows to every raccoon nearby.' : 'The Trash King will sell once a server with the shop rules is connected.'}</p>`;
+    <p class="shop-note">${p.got ? 'Buying a hat wears it right away. Tap an equipped hat to take it off.' : 'The Trash King will sell once a server with the shop rules is connected.'}</p>`;
   const t = performance.now() / 1000;
   for (const cv of $('#modal-card').querySelectorAll('canvas.hat-preview')) {
     const i = +cv.dataset.hat;
@@ -1551,9 +1576,11 @@ function drawGlider(g, t, phase) {
   g.restore();
 }
 function drawBody(g) {
-  const grad = g.createLinearGradient(0, -32, 0, -2);
-  grad.addColorStop(0, '#98a0ab'); grad.addColorStop(0.55, '#7d8492'); grad.addColorStop(1, '#5c626d');
-  g.fillStyle = grad;
+  g.fillStyle = g._bodyGrad || (g._bodyGrad = (() => {
+    const grad = g.createLinearGradient(0, -32, 0, -2);
+    grad.addColorStop(0, '#98a0ab'); grad.addColorStop(0.55, '#7d8492'); grad.addColorStop(1, '#5c626d');
+    return grad;
+  })());
   g.beginPath(); g.ellipse(0, -17, 11.5, 14, 0, 0, TAU); g.fill();
   g.fillStyle = '#d8d3c4';
   g.beginPath(); g.ellipse(1.5, -14, 7, 9.5, -0.1, 0, TAU); g.fill();
@@ -1581,8 +1608,11 @@ function drawHead(g, t, phase, emote) {
   g.fillStyle = '#c98b9a';
   g.beginPath(); g.arc(-7.8, -43.5, 2.4, 0, TAU); g.fill();
   g.beginPath(); g.arc(7.8, -43.5, 2.4, 0, TAU); g.fill();
-  const hg = g.createLinearGradient(0, -46, 0, -24);
-  hg.addColorStop(0, '#a2a9b3'); hg.addColorStop(1, '#7d8492');
+  const hg = g._headGrad || (g._headGrad = (() => {
+    const gr = g.createLinearGradient(0, -46, 0, -24);
+    gr.addColorStop(0, '#a2a9b3'); gr.addColorStop(1, '#7d8492');
+    return gr;
+  })());
   g.fillStyle = hg;
   g.beginPath(); g.arc(0, -34.5, 11, 0, TAU); g.fill();
   g.fillStyle = '#e9e2cf';
@@ -1742,6 +1772,7 @@ function burst(x, y, color, n) {
 function addFloat(x, y, text, color) { fx.floats.push({ x, y, text, color, t0: performance.now() }); }
 function spawnSplat(x, y, dx, dy, kind) {
   fx.splats.push({ x0: x, y0: y, x1: x + dx, y1: y + dy, kind, t0: performance.now(), dur: 380 });
+  if (fx.splats.length > 60) fx.splats.shift();
   fx.decals.push({ x: x + dx, y: y + dy, kind, t0: performance.now(), rot: Math.random() * TAU });
   if (fx.decals.length > 40) fx.decals.shift();
 }
@@ -1818,9 +1849,19 @@ function drawFloats(now) {
 }
 
 // ----------------------------------------------------------------- labels
+const nameWidths = new Map();
+function nameWidth(g, name) {
+  let w = nameWidths.get(name);
+  if (w === undefined) {
+    g.font = `800 11px ${FONT}`;
+    w = g.measureText(name).width;
+    nameWidths.set(name, w);
+  }
+  return w;
+}
 function drawActorLabel(a, isMe) {
   const x = sx(a.rx), y = sy(a.ry) - 64 * cam.zoom;
-  if (x < -80 || x > W + 80) return;
+  if (x < -80 || x > W + 80 || y < -60 || y > H + 40) return;
   const now = performance.now();
   ctx.save();
   ctx.textAlign = 'center';
@@ -1838,11 +1879,11 @@ function drawActorLabel(a, isMe) {
     y -= 34;
   }
   const name = isMe ? 'You' : a.name || '…';
-  ctx.font = `800 11px ${FONT}`;
-  const tw = ctx.measureText(name).width + 14;
+  const tw = nameWidth(ctx, name) + 14;
   rr(ctx, x - tw / 2, y - 8, tw, 16, 8);
   ctx.fillStyle = isMe ? 'rgba(167,232,95,.95)' : 'rgba(12,24,16,.72)'; ctx.fill();
   ctx.fillStyle = isMe ? '#123526' : '#fff7e6';
+  ctx.font = `800 11px ${FONT}`;
   ctx.fillText(name, x, y + 0.5);
   ctx.restore();
 }
@@ -2020,6 +2061,7 @@ function drawJoinPreview(t) {
 // ------------------------------------------------------------- main loop
 let lastFrame = performance.now();
 let miniTimer = 0;
+let mmHot = '';
 function frame(now) {
   requestAnimationFrame(frame);
   tick(now);
@@ -2059,10 +2101,13 @@ function tick(now) {
   if (now > flashTimer) { flashTimer = now + 250; renderLayers(); }
   if (hotspot.has) {
     const d = Math.round(dist(hotspot.x, hotspot.y, me.rx, me.ry));
-    $('#mm-hot').textContent = d < 200 ? 'Pizza Truck: here!' : `Pizza Truck: ${d}u`;
+    const text = d < 200 ? 'Pizza Truck: here!' : `Pizza Truck: ${d}u`;
+    if (text !== mmHot) { mmHot = text; $('#mm-hot').textContent = text; }
   }
   if (dump.open) {
     if (dump.waiting && now - dump.start > 700) startPractice();
+    else if (!dump.waiting && !dump.done && !dump.pending && (dumpTick() > 300 || dumpTick() > dump.targets[dump.stage] + PRY_WINDOW)) dumpFail();
+    else if (dump.pending && now - dump.pendingAt > 2500) closeDumpster();
     drawDumpsterWheel(now);
   }
   drawJoinPreview(t);
@@ -2079,11 +2124,14 @@ function render(now, t) {
   // props and actors share one y-sorted pass so the world overlaps right
   const items = [];
   if (landmarks) {
-    for (const h of landmarks.hideouts) items.push({ y: h.y, kind: 'hideout', o: h });
-    for (let i = 0; i < landmarks.dumpsters.length; i++) items.push({ y: landmarks.dumpsters[i].y, kind: 'dumpster', o: landmarks.dumpsters[i], i });
+    for (const h of landmarks.hideouts) if (inView(h.x, h.y, 220)) items.push({ y: h.y, kind: 'hideout', o: h });
+    for (let i = 0; i < landmarks.dumpsters.length; i++) {
+      const d = landmarks.dumpsters[i];
+      if ((d.layer === me.layer || (d.layer <= 1 && me.layer <= 1)) && inView(d.x, d.y, 120)) items.push({ y: d.y, kind: 'dumpster', o: d, i });
+    }
   }
-  if (hotspot.has) items.push({ y: hotspot.y, kind: 'truck' });
-  for (const e of ents.values()) items.push({ y: e.ry, kind: 'ent', o: e });
+  if (hotspot.has && inView(hotspot.x, hotspot.y, 220)) items.push({ y: hotspot.y, kind: 'truck' });
+  for (const e of ents.values()) if (entVisible(e) && inView(e.rx, e.ry, 160)) items.push({ y: e.ry, kind: 'ent', o: e });
   items.push({ y: me.ry, kind: 'me' });
   items.sort((a, b) => a.y - b.y);
   for (const it of items) {
