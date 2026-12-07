@@ -225,6 +225,20 @@ func TestLinuxConcurrentSendAndTick(t *testing.T) {
 		senders.Add(1)
 		go func(w int) {
 			defer senders.Done()
+			// Client DATA races the Tick sweep, so -race covers the rx counters.
+			move := protocol.AppendMove(nil, 1, 0.5, -0.5)
+			d := make([]byte, 0, protocol.DGramMax)
+			for seq := uint32(1); seq <= 50; seq++ {
+				d = d[:0]
+				var at int
+				d, at = protocol.AppendDataHeader(d, sids[w], 1, 0, seq+1, 0, 1)
+				d = protocol.AppendRel(d, seq, move)
+				protocol.SetNRel(d, at, 1)
+				if _, err := conns[w].Write(d); err != nil {
+					t.Errorf("client %d write: %v", w, err)
+					return
+				}
+			}
 			a.SendTickBatch(w, sids[w], 1, rel, nil)
 			a.FlushWorker(w)
 		}(w)

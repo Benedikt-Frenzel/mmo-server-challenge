@@ -97,8 +97,9 @@ type session struct {
 	outHead  int
 	outBytes int
 	arena    []byte
-	rxMsgs   uint32
-	rxBytes  uint32
+	// rxMsgs and rxBytes are reset by Tick on another goroutine.
+	rxMsgs  atomic.Uint32
+	rxBytes atomic.Uint32
 }
 
 // pendingFrame is a decoded client frame waiting to be copied into the
@@ -311,7 +312,7 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	pending := c.pending[sock][:0]
 	drop := false
 	s.mu.Lock()
-	s.rxBytes += uint32(len(d))
+	s.rxBytes.Add(uint32(len(d)))
 	s.ack(data.Ack)
 	for _, m := range data.Rel {
 		switch {
@@ -342,14 +343,17 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	if !drop && len(data.Unrel) > 0 {
 		drop = c.deliver(s, data.Unrel, &pending)
 	}
-	if s.rxMsgs > maxMsgsPerTick || s.rxBytes > maxBytesPerTick {
+	if s.rxMsgs.Load() > maxMsgsPerTick || s.rxBytes.Load() > maxBytesPerTick {
 		drop = true
 	}
 	s.mu.Unlock()
 
-	for _, f := range pending {
-		sh.in.push(EventMessage, f.session, f.opcode, f.payload)
+	if !drop {
+		for _, f := range pending {
+			sh.in.push(EventMessage, f.session, f.opcode, f.payload)
+		}
 	}
+	clear(pending)
 	c.pending[sock] = pending[:0]
 	if drop {
 		c.closeSession(s, true)
@@ -365,7 +369,7 @@ func (c *core) deliver(s *session, body []byte, pending *[]pendingFrame) bool {
 			return true
 		}
 		*pending = append(*pending, pendingFrame{session: s.id, opcode: f.Opcode, payload: f.Payload})
-		s.rxMsgs++
+		s.rxMsgs.Add(1)
 		p += n
 	}
 	return false
@@ -586,8 +590,8 @@ func (c *core) tick(now time.Time) {
 		sh := &c.shards[i]
 		sh.mu.Lock()
 		for id, s := range sh.sessions {
-			s.rxMsgs = 0
-			s.rxBytes = 0
+			s.rxMsgs.Store(0)
+			s.rxBytes.Store(0)
 			killed := s.kill.Load()
 			timedOut := nowN-s.lastRx.Load() > int64(IdleTimeout)
 			if !killed && !timedOut {
@@ -634,6 +638,7 @@ func (c *core) DropSession(sessionID uint32) {
 // DrainInbound moves events to dst, shard by shard. The events are valid until
 // the next call.
 func (c *core) DrainInbound(dst []InboundEvent) []InboundEvent {
+	dst = dst[:0]
 	for i := range c.shards {
 		dst = c.shards[i].in.drain(dst)
 	}

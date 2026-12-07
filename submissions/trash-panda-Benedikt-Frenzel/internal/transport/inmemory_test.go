@@ -329,6 +329,22 @@ func TestInMemoryDeterministic(t *testing.T) {
 	}
 }
 
+func TestDrainInboundResetsDst(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+
+	evs := a.DrainInbound(nil)
+	if len(evs) == 0 {
+		t.Fatal("no connect event to drain")
+	}
+	a.Tick(time.Unix(0, 0)) // idle tick: nothing new arrives
+	if evs = a.DrainInbound(evs); len(evs) != 0 {
+		t.Fatalf("idle drain kept %d stale events", len(evs))
+	}
+}
+
 func TestMultiDatagramSnapshot(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)
