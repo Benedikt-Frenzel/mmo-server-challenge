@@ -61,7 +61,7 @@ testable on its own (the transport even has an in-memory adapter).
   `0 allocs/op`, asserted by `TestGameWiredTickDoesNotAllocate`, and workers diff
   visible sets through a generation-stamped slot array instead of allocating maps.
 - **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded
-  once per tick, then worker goroutines merge-diff sorted visible-ID lists:
+  once per tick, then worker goroutines diff each player's visible set using that slot array:
   `INFO` before the first `STATE`, `LEAVE` past 155 units.
 - **Counting-sort spatial grid.** 400 × 400 cells, rebuilt each tick in O(players),
   so AOI queries touch only neighbouring cells. Near players get 20 Hz, far ones
