@@ -644,6 +644,11 @@ func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []
 	}
 }
 
+// zeroPad pads the non-final segments of a tick to DGramMax. It lives at
+// package level because it is only ever read; a local copy would clear 1400
+// stack bytes on every pack call.
+var zeroPad [protocol.DGramMax]byte
+
 // pack writes one session's tick into datagrams. Every datagram of the tick
 // shares seg/nseg, with reliable messages first and the unreliable snapshot
 // last, exactly as docs/PROTOCOL.md describes. It runs under s.mu; the caller
@@ -655,7 +660,6 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	var nrel uint16
 	nrelAt := 0
 	pad := c.padSegs.Load()
-	var zeros [protocol.DGramMax]byte
 
 	// Reserve room for the snapshot while leaving room for reliable progress.
 	relLimit := maxSegs
@@ -674,7 +678,7 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 			if pad {
 				// Equal-size segments: only the final datagram may be short,
 				// which is what gso_size = DGramMax needs.
-				d = append(d, zeros[:protocol.DGramMax-(len(d)-int(starts[len(starts)-1]))]...)
+				d = append(d, zeroPad[:protocol.DGramMax-(len(d)-int(starts[len(starts)-1]))]...)
 			}
 		}
 		seg := len(starts)

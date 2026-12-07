@@ -224,15 +224,22 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		copy(b.data[off:], d)
 		b.used += len(d)
 		i := b.n - 1
+		if b.segs[i] == 1 {
+			// The second segment makes this message a train for the kernel to
+			// split; a lone segment needs no cmsg at all.
+			b.gso = true
+			b.msgs[i].Hdr.Control = &b.cmsg[i*cmsgSpace]
+			b.msgs[i].Hdr.Controllen = uint64(cmsgSpace)
+		}
 		b.segs[i]++
 		b.iovs[i].Len = uint64(b.used - int(b.offs[i]))
 		b.seg = seg
-		b.open = b.segs[i] < maxGSOSegs
+		b.open = b.segs[i] < maxGSOSegs && seg+1 < nseg
 		return
 	}
-	// A new message starts here. Splitting a train when the batch is full is
-	// fine: every datagram stands on its own.
-	if b.open || len(d) > cap(b.data)-b.used {
+	// A new message starts here. Splitting a train across a flush is fine:
+	// every datagram stands on its own.
+	if len(d) > cap(b.data)-b.used {
 		a.flushBatch(w, sock)
 		gso = a.gso.Load() && nseg > 1
 	}
@@ -260,9 +267,9 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 	b.segs[i] = 1
 	b.n++
 	if gso {
-		b.gso, b.open, b.seg = true, true, seg
-		b.msgs[i].Hdr.Control = &b.cmsg[i*cmsgSpace]
-		b.msgs[i].Hdr.Controllen = uint64(cmsgSpace)
+		b.open, b.seg = seg+1 < nseg, seg
+	} else {
+		b.open = false // not this train's next segment: the train is closed
 	}
 	if b.n == sendBatchCap {
 		a.flushBatch(w, sock)
@@ -298,11 +305,45 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 		return
 	}
 	fd := a.fds[sock]
-	done := 0
+	done, err := a.sendMsgs(fd, b, b.msgs[:b.n])
 	var drop uint64
-send:
-	for fd >= 0 && done < b.n && !a.closed.Load() {
-		n, err := sendmmsg(fd, b.msgs[done:b.n])
+	if b.gsoRejection(err) {
+		// The kernel rejected UDP_SEGMENT: send the rest as plain datagrams,
+		// and stop packing trains from now on. Another socket or worker may
+		// already have turned GSO off, but this batch still carries a tagged
+		// message, so the fallback must run regardless.
+		a.gso.Store(false)
+		a.core.padSegs.Store(false)
+		left := b.segments(done, b.n)
+		if sent := a.sendPlain(fd, b, done); sent < left {
+			drop += uint64(left - sent)
+		}
+		done = b.n
+	}
+	if left := b.segments(done, b.n); left > 0 {
+		drop += uint64(left)
+	}
+	if drop > 0 {
+		b.dropped.Add(drop)
+	}
+	b.reset()
+}
+
+// gsoRejection reports whether err is the kernel refusing UDP_SEGMENT on a
+// batch that still carries a tagged message; the datagrams then go out plain.
+func (b *txBatch) gsoRejection(err error) bool {
+	return b.gso && (err == unix.EIO || err == unix.EINVAL || err == unix.ENOPROTOOPT)
+}
+
+// sendMsgs sends msgs until they are all out, the adapter closes, or a hard
+// error stops it; a blocked socket waits for POLLOUT. It returns how many
+// messages the kernel took and the error that stopped the sending (nil when
+// everything went out). Real errors are counted here once; a UDP_SEGMENT
+// rejection is returned uncounted for the caller to fall back on.
+func (a *LinuxUDPAdapter) sendMsgs(fd int, b *txBatch, msgs []unix.Mmsghdr) (int, error) {
+	done := 0
+	for fd >= 0 && done < len(msgs) && !a.closed.Load() {
+		n, err := sendmmsg(fd, msgs[done:])
 		if err == nil && n > 0 {
 			done += n
 			continue
@@ -310,22 +351,11 @@ send:
 		if err == unix.EINTR {
 			continue
 		}
-		if err != nil && b.gso && a.gso.Load() &&
-			(err == unix.EIO || err == unix.EINVAL || err == unix.ENOPROTOOPT) {
-			// The kernel rejected UDP_SEGMENT: send the rest as plain
-			// datagrams, and stop packing trains from now on.
-			a.gso.Store(false)
-			a.core.padSegs.Store(false)
-			left := b.segments(done, b.n)
-			if sent := a.sendPlain(fd, b, done); sent < left {
-				drop += uint64(left - sent)
-			}
-			done = b.n
-			break
-		}
 		if err != nil && err != unix.EAGAIN && err != unix.EWOULDBLOCK {
-			b.errs.Add(1)
-			break
+			if !b.gsoRejection(err) {
+				b.errs.Add(1)
+			}
+			return done, err
 		}
 		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
 		for !a.closed.Load() {
@@ -335,20 +365,14 @@ send:
 			b.waitNanos.Add(uint64(time.Since(t0)))
 			if err != nil && err != unix.EINTR {
 				b.errs.Add(1)
-				break send
+				return done, err
 			}
 			if ready > 0 {
 				break
 			}
 		}
 	}
-	if left := b.segments(done, b.n); left > 0 {
-		drop += uint64(left)
-	}
-	if drop > 0 {
-		b.dropped.Add(drop)
-	}
-	b.reset()
+	return done, nil
 }
 
 // sendPlain resends messages [from,n) one datagram at a time. It is only
@@ -380,34 +404,8 @@ func (a *LinuxUDPAdapter) sendPlain(fd int, b *txBatch, from int) int {
 			Iovlen:  1,
 		}
 	}
-	done := 0
-	for done < len(msgs) && fd >= 0 && !a.closed.Load() {
-		n, err := sendmmsg(fd, msgs[done:])
-		if err == nil && n > 0 {
-			done += n
-			continue
-		}
-		if err == unix.EINTR {
-			continue
-		}
-		if err != nil && err != unix.EAGAIN && err != unix.EWOULDBLOCK {
-			break
-		}
-		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
-		for !a.closed.Load() {
-			t0 := time.Now()
-			ready, err := unix.Poll(pfd, pollMillis)
-			b.waits.Add(1)
-			b.waitNanos.Add(uint64(time.Since(t0)))
-			if err != nil && err != unix.EINTR {
-				return done
-			}
-			if ready > 0 {
-				break
-			}
-		}
-	}
-	return done
+	sent, _ := a.sendMsgs(fd, b, msgs)
+	return sent
 }
 
 // SendStats returns the datagrams the kernel refused and the sendmmsg errors
