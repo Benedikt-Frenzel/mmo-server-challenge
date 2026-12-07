@@ -26,35 +26,86 @@ func main() {
 	}
 }
 
-func run() error {
-	port := flag.Int("port", envInt("PORT", 7000), "base UDP port; the server binds port..port+15")
-	seed := flag.Uint64("seed", envUint64("HOTSPOT_SEED", 42), "hotspot seed")
-	terrainPath := flag.String("terrain", "terrain.txt", "terrain map file")
-	workers := flag.Int("workers", runtime.NumCPU(), "fan-out worker pool size")
-	maxPlayers := flag.Int("max-players", 65536, "preallocated player slots")
-	flag.Parse()
+// config is the server's settings after flags and environment are merged.
+type config struct {
+	port        int
+	seed        uint64
+	terrainPath string
+	workers     int
+	maxPlayers  int
+}
 
-	m, err := terrain.Load(*terrainPath)
+// parseConfig reads args and the environment. A flag given on the command line
+// wins over its environment variable (PORT, HOTSPOT_SEED).
+func parseConfig(args []string) (config, error) {
+	fs := flag.NewFlagSet("trash-panda", flag.ContinueOnError)
+	port := fs.Int("port", 7000, "base UDP port; the server binds port..port+15")
+	seed := fs.Uint64("seed", 42, "hotspot seed")
+	terrainPath := fs.String("terrain", "terrain.txt", "terrain map file")
+	workers := fs.Int("workers", runtime.NumCPU(), "fan-out worker pool size")
+	maxPlayers := fs.Int("max-players", 65536, "preallocated player slots")
+	if err := fs.Parse(args); err != nil {
+		return config{}, err
+	}
+
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if !set["port"] {
+		v, err := envInt("PORT", *port)
+		if err != nil {
+			return config{}, err
+		}
+		*port = v
+	}
+	if !set["seed"] {
+		v, err := envUint64("HOTSPOT_SEED", *seed)
+		if err != nil {
+			return config{}, err
+		}
+		*seed = v
+	}
+	if *port < 1 {
+		return config{}, fmt.Errorf("port must be >= 1, got %d", *port)
+	}
+	if *workers < 1 {
+		return config{}, fmt.Errorf("workers must be >= 1, got %d", *workers)
+	}
+	return config{
+		port:        *port,
+		seed:        *seed,
+		terrainPath: *terrainPath,
+		workers:     *workers,
+		maxPlayers:  *maxPlayers,
+	}, nil
+}
+
+func run() error {
+	cfg, err := parseConfig(os.Args[1:])
+	if err != nil {
+		return err
+	}
+
+	m, err := terrain.Load(cfg.terrainPath)
 	if err != nil {
 		return fmt.Errorf("load terrain: %w", err)
 	}
 	if err := m.Validate(); err != nil {
-		return fmt.Errorf("invalid terrain %s: %w", *terrainPath, err)
+		return fmt.Errorf("invalid terrain %s: %w", cfg.terrainPath, err)
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	tx := transport.NewLinuxUDPAdapter(*workers)
-	if err := tx.Start(*port); err != nil {
-		return fmt.Errorf("start transport on port %d: %w", *port, err)
+	tx := transport.NewLinuxUDPAdapter(cfg.workers)
+	if err := tx.Start(cfg.port); err != nil {
+		return fmt.Errorf("start transport on port %d: %w", cfg.port, err)
 	}
 	defer tx.Close()
 
 	eng := engine.New(engine.Config{
-		MaxPlayers:  *maxPlayers,
-		Workers:     *workers,
-		HotspotSeed: *seed,
+		MaxPlayers:  cfg.maxPlayers,
+		Workers:     cfg.workers,
+		HotspotSeed: cfg.seed,
 	}, m, tx, nil)
 	if err := eng.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 		return err
@@ -62,26 +113,26 @@ func run() error {
 	return nil
 }
 
-func envInt(name string, def int) int {
+func envInt(name string, def int) (int, error) {
 	v := os.Getenv(name)
 	if v == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil {
-		log.Fatalf("%s=%q is not an integer", name, v)
+		return 0, fmt.Errorf("%s=%q is not an integer", name, v)
 	}
-	return n
+	return n, nil
 }
 
-func envUint64(name string, def uint64) uint64 {
+func envUint64(name string, def uint64) (uint64, error) {
 	v := os.Getenv(name)
 	if v == "" {
-		return def
+		return def, nil
 	}
 	n, err := strconv.ParseUint(v, 10, 64)
 	if err != nil {
-		log.Fatalf("%s=%q is not a u64", name, v)
+		return 0, fmt.Errorf("%s=%q is not a u64", name, v)
 	}
-	return n
+	return n, nil
 }
