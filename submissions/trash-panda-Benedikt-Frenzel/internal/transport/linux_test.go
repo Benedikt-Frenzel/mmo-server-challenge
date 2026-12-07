@@ -380,6 +380,37 @@ func TestLinuxUDPGSO(t *testing.T) {
 	}
 }
 
+func TestLinuxGSOTrainSplit(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	a.gso.Store(true)
+	const segments = 41
+	var buf [protocol.DGramMax]byte
+	for seg := uint8(0); seg < segments; seg++ {
+		d, _ := protocol.AppendDataHeader(buf[:0], 16, 0, 1, 1, seg, segments)
+		a.emit(0, 0, addrA, d[:protocol.DGramMax])
+	}
+
+	b := &a.workers[0].batches[0]
+	if b.n != 2 {
+		t.Fatalf("queued %d messages, want 2", b.n)
+	}
+	first, last := b.msgs[0].Hdr, b.msgs[1].Hdr
+	if b.segs[0] != 40 || first.Iov.Len != 56000 {
+		t.Fatalf("first message has %d segments and %d bytes, want 40 and 56000", b.segs[0], first.Iov.Len)
+	}
+	if first.Control == nil || first.Controllen != uint64(cmsgSpace) {
+		t.Fatalf("first message control pointer %p and length %d, want UDP_SEGMENT", first.Control, first.Controllen)
+	}
+	cmsg := (*unix.Cmsghdr)(unsafe.Pointer(first.Control))
+	if cmsg.Level != unix.SOL_UDP || cmsg.Type != unix.UDP_SEGMENT {
+		t.Fatalf("first control message has level %d and type %d, want UDP_SEGMENT", cmsg.Level, cmsg.Type)
+	}
+	if b.segs[1] != 1 || last.Iov.Len != 1400 || last.Control != nil || last.Controllen != 0 {
+		t.Fatalf("last message has %d segments, %d bytes and %d control bytes, want 1, 1400 and 0",
+			b.segs[1], last.Iov.Len, last.Controllen)
+	}
+}
+
 // TestLinuxGSOFallbackTwoSockets queues a UDP_SEGMENT train on each of two
 // socketpairs. The first rejection turns GSO off for the whole adapter, and
 // the second batch is still tagged: it must fall back just the same instead

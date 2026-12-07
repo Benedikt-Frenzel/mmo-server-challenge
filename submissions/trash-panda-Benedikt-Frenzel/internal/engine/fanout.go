@@ -5,12 +5,7 @@ import (
 
 	"trash-panda/internal/protocol"
 	"trash-panda/internal/terrain"
-)
-
-const (
-	// fanChunk is how many active players one worker claims at a time before
-	// stealing the next block, so dense hotspots spread over every worker.
-	fanChunk = 16
+	"trash-panda/internal/transport"
 )
 
 // fanWorker is one goroutine of the fixed fan-out pool, with its own scratch
@@ -27,14 +22,11 @@ type fanWorker struct {
 }
 
 // fanout runs the pool over the active players and flushes each worker's send
-// batch. Workers steal fixed-size chunks off a shared cursor, so a dense
-// hotspot is spread over all of them instead of pinning a socket to one. The
-// pool is created once; a tick spawns nothing.
+// batch. Each socket has a single sender, avoiding contention in the kernel.
 func (e *Engine) fanout() {
 	if len(e.active) == 0 {
 		return
 	}
-	e.fanCursor.Store(0)
 	if len(e.workers) == 1 {
 		e.fanPlayers(e.workers[0], e.active)
 		return
@@ -55,12 +47,8 @@ func (e *Engine) fanLoop(w *fanWorker) {
 }
 
 func (e *Engine) fanPlayers(w *fanWorker, slots []int32) {
-	for {
-		off := int(e.fanCursor.Add(fanChunk)) - fanChunk
-		if off >= len(slots) {
-			break
-		}
-		for _, slot := range slots[off:min(off+fanChunk, len(slots))] {
+	for _, slot := range slots {
+		if int(e.session[slot]&(transport.MaxPorts-1))%len(e.workers) == w.id {
 			e.fanPlayer(w, slot)
 		}
 	}

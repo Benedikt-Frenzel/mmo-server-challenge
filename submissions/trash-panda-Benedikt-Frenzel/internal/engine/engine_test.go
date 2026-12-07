@@ -1449,13 +1449,18 @@ func TestCloseIdempotent(t *testing.T) {
 
 type fanoutCoverageTransport struct {
 	*transport.InMemoryAdapter
-	t    *testing.T
-	mu   sync.Mutex
-	last map[uint32]uint32 // session -> tick it last got a snapshot for
-	per  map[uint32]int    // tick -> snapshots sent
+	t       *testing.T
+	workers int
+	mu      sync.Mutex
+	last    map[uint32]uint32 // session -> tick it last got a snapshot for
+	per     map[uint32]int    // tick -> snapshots sent
 }
 
 func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint32, rel, unrel []byte) {
+	socket := int(session & 15)
+	if want := socket % tx.workers; worker != want {
+		tx.t.Errorf("tick %d: socket %d sent by worker %d, want %d", tick, socket, worker, want)
+	}
 	tx.mu.Lock()
 	if lt, ok := tx.last[session]; ok && lt == tick {
 		tx.t.Errorf("session %d got two snapshots on tick %d", session, tick)
@@ -1466,15 +1471,14 @@ func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint3
 	tx.InMemoryAdapter.SendTickBatch(worker, session, tick, rel, unrel)
 }
 
-// TestFanoutWorkStealing checks the dynamic chunk cursor: every active player
-// gets exactly one snapshot per tick (no block skipped or handled twice), and
-// the whole fan-out runs under -race.
-func TestFanoutWorkStealing(t *testing.T) {
+// TestFanoutSocketOwnership checks that each active player gets a single
+// snapshot per tick from the worker assigned to its socket.
+func TestFanoutSocketOwnership(t *testing.T) {
 	const workers = 3
 	h := newHarnessWorkers(t, workers)
 	defer h.e.Close()
 	tx := &fanoutCoverageTransport{
-		InMemoryAdapter: h.a, t: t,
+		InMemoryAdapter: h.a, t: t, workers: workers,
 		last: make(map[uint32]uint32), per: make(map[uint32]int),
 	}
 	h.e.tx = tx
@@ -1485,7 +1489,7 @@ func TestFanoutWorkStealing(t *testing.T) {
 	if len(h.e.active) != transport.MaxPorts*2 {
 		t.Fatalf("joined %d players, want %d", len(h.e.active), transport.MaxPorts*2)
 	}
-	// Stack everyone on one hotspot so a static socket split would unbalance.
+	// Stack viewers together so every worker exercises near- and far-ring scans.
 	for _, s := range h.e.active {
 		h.e.x[s], h.e.y[s] = 2000+float32(s%16)*5, 2000+float32(s/16)*5
 	}
@@ -1495,7 +1499,7 @@ func TestFanoutWorkStealing(t *testing.T) {
 		tx.mu.Lock()
 		if got, want := tx.per[tick], len(h.e.active); got != want {
 			tx.mu.Unlock()
-			t.Fatalf("tick %d: %d snapshots, want %d (block missed or split)", tick, got, want)
+			t.Fatalf("tick %d: %d snapshots, want %d", tick, got, want)
 		}
 		for _, c := range h.clients {
 			if _, ok := h.e.slotOf.get(c.session); ok && tx.last[c.session] != tick {

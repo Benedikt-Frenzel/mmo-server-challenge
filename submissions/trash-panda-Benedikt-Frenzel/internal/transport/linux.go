@@ -315,6 +315,7 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 		a.gso.Store(false)
 		a.core.padSegs.Store(false)
 		left := b.segments(done, b.n)
+		b.gso = false
 		if sent := a.sendPlain(fd, b, done); sent < left {
 			drop += uint64(left - sent)
 		}

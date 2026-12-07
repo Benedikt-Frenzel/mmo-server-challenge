@@ -7,12 +7,12 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"log"
 	"math"
 	"runtime"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"trash-panda/internal/protocol"
@@ -187,7 +187,6 @@ type Engine struct {
 	inBuf []transport.InboundEvent
 
 	workers   []*fanWorker
-	fanCursor atomic.Int32 // shared work-stealing cursor into active
 	fanWG     sync.WaitGroup
 	poolWG    sync.WaitGroup
 	closeOnce sync.Once
@@ -305,9 +304,19 @@ func (e *Engine) Run(ctx context.Context) error {
 			late++
 		}
 		if now := time.Now(); now.Sub(report) >= 5*time.Second {
-			log.Printf("tick %d | players %d | avg %.2fms | worst %.2fms | late %d",
+			var sendStats string
+			if tx, ok := e.tx.(interface {
+				SendStats() (dropped, errs uint64)
+				SendWaitStats() (waits, nanos uint64)
+			}); ok {
+				drops, errs := tx.SendStats()
+				waits, nanos := tx.SendWaitStats()
+				sendStats = fmt.Sprintf(" | drops %d | errs %d | waits %d | wait_ms %.3f",
+					drops, errs, waits, float64(nanos)/float64(time.Millisecond))
+			}
+			log.Printf("tick %d | players %d | avg %.2fms | worst %.2fms | late %d%s",
 				e.tick, len(e.active), float64(sum.Microseconds())/float64(ticks)/1e3,
-				float64(worst.Microseconds())/1e3, late)
+				float64(worst.Microseconds())/1e3, late, sendStats)
 			sum, worst, ticks, late, report = 0, 0, 0, 0, now
 		}
 		next = nextTick(next, period, time.Now())
