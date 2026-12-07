@@ -19,7 +19,13 @@ const (
 	sendBatchCap = 64
 	sockBuf      = 32 << 20
 	pollMillis   = 25
+
+	// UDP GSO allows at most 40 segments (and 64 KB) per message.
+	maxGSOSegs = 40
 )
+
+// cmsgSpace is the room one UDP_SEGMENT control message occupies.
+var cmsgSpace = unix.CmsgSpace(2)
 
 // txBatch is one worker's preallocated sendmmsg queue for one socket.
 type txBatch struct {
@@ -27,8 +33,14 @@ type txBatch struct {
 	iovs  []unix.Iovec
 	msgs  []unix.Mmsghdr
 	addrs []unix.RawSockaddrInet4
-	n     int // datagrams queued
-	used  int // bytes used in data
+	cmsg  []byte  // one UDP_SEGMENT control message per slot
+	offs  []int32 // payload start of each queued message in data
+	segs  []uint8 // datagrams each queued message carries
+	n     int     // messages queued
+	used  int     // bytes used in data
+	gso   bool    // the batch queued a UDP_SEGMENT message
+	open  bool    // the last message is a GSO train still taking segments
+	seg   uint8   // seg index of the last segment in the open train
 	// Send pressure, observable without allocating: datagrams the kernel
 	// refused (they are this tick's data; reliable ones are resent) and
 	// sendmmsg calls that returned an error.
@@ -54,6 +66,7 @@ type LinuxUDPAdapter struct {
 	ports   []int
 	closed  atomic.Bool
 	started atomic.Bool
+	gso     atomic.Bool // UDP_SEGMENT accepted; cleared on the first rejection
 	once    sync.Once
 	wg      sync.WaitGroup
 	workers []linuxWorker
@@ -80,6 +93,16 @@ func NewLinuxUDPAdapter(workers int) *LinuxUDPAdapter {
 			b.iovs = make([]unix.Iovec, sendBatchCap)
 			b.msgs = make([]unix.Mmsghdr, sendBatchCap)
 			b.addrs = make([]unix.RawSockaddrInet4, sendBatchCap)
+			b.offs = make([]int32, sendBatchCap)
+			b.segs = make([]uint8, sendBatchCap)
+			b.cmsg = make([]byte, sendBatchCap*cmsgSpace)
+			for i := 0; i < sendBatchCap; i++ {
+				c := (*unix.Cmsghdr)(unsafe.Pointer(&b.cmsg[i*cmsgSpace]))
+				c.Len = uint64(unix.CmsgLen(2))
+				c.Level = unix.SOL_UDP
+				c.Type = unix.UDP_SEGMENT
+				*(*uint16)(unsafe.Pointer(&b.cmsg[i*cmsgSpace+unix.CmsgLen(0)])) = protocol.DGramMax
+			}
 		}
 	}
 	return a
@@ -124,6 +147,10 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 		a.fds[i] = fd
 		a.ports[i] = sa.(*unix.SockaddrInet4).Port
 	}
+	// Multi-datagram ticks go out as one UDP_SEGMENT message; the first
+	// rejection turns this off and the batches fall back to plain datagrams.
+	a.core.padSegs.Store(true)
+	a.gso.Store(true)
 	for i := 0; i < MaxPorts; i++ {
 		a.wg.Add(1)
 		go a.recvLoop(i, a.fds[i])
@@ -178,14 +205,36 @@ func (a *LinuxUDPAdapter) send(sock int, to Addr, d []byte) {
 	_ = unix.Sendto(a.fds[sock], d, unix.MSG_DONTWAIT, sa)
 }
 
-// emit copies a tick datagram into the worker's sendmmsg batch.
+// emit copies a tick datagram into the worker's sendmmsg batch. Consecutive
+// segments of one multi-datagram tick share one message tagged UDP_SEGMENT, so
+// the kernel splits them into datagrams itself.
 func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 	if w < 0 || w >= len(a.workers) || sock < 0 || sock >= MaxPorts {
 		return
 	}
 	b := &a.workers[w].batches[sock]
-	if len(d) > cap(b.data)-b.used {
+	var seg, nseg uint8
+	if len(d) > protocol.NsegAt && d[0] == protocol.KindData {
+		seg, nseg = d[protocol.NsegAt-1], d[protocol.NsegAt]
+	}
+	gso := a.gso.Load() && nseg > 1
+	if gso && b.open && seg == b.seg+1 && len(d) <= cap(b.data)-b.used {
+		off := b.used
+		b.data = b.data[:off+len(d)]
+		copy(b.data[off:], d)
+		b.used += len(d)
+		i := b.n - 1
+		b.segs[i]++
+		b.iovs[i].Len = uint64(b.used - int(b.offs[i]))
+		b.seg = seg
+		b.open = b.segs[i] < maxGSOSegs
+		return
+	}
+	// A new message starts here. Splitting a train when the batch is full is
+	// fine: every datagram stands on its own.
+	if b.open || len(d) > cap(b.data)-b.used {
 		a.flushBatch(w, sock)
+		gso = a.gso.Load() && nseg > 1
 	}
 	off := b.used
 	b.data = b.data[:off+len(d)]
@@ -207,7 +256,14 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		Iovlen:  1,
 	}
 	b.msgs[i].Len = 0
+	b.offs[i] = int32(off)
+	b.segs[i] = 1
 	b.n++
+	if gso {
+		b.gso, b.open, b.seg = true, true, seg
+		b.msgs[i].Hdr.Control = &b.cmsg[i*cmsgSpace]
+		b.msgs[i].Hdr.Controllen = uint64(cmsgSpace)
+	}
 	if b.n == sendBatchCap {
 		a.flushBatch(w, sock)
 	}
@@ -223,6 +279,19 @@ func (a *LinuxUDPAdapter) FlushWorker(w int) {
 	}
 }
 
+// segments counts the datagrams carried by messages [from,to).
+func (b *txBatch) segments(from, to int) (n int) {
+	for i := from; i < to; i++ {
+		n += int(b.segs[i])
+	}
+	return n
+}
+
+func (b *txBatch) reset() {
+	b.n, b.used, b.gso, b.open = 0, 0, false, false
+	b.data = b.data[:0]
+}
+
 func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 	b := &a.workers[w].batches[sock]
 	if b.n == 0 {
@@ -230,6 +299,7 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 	}
 	fd := a.fds[sock]
 	done := 0
+	var drop uint64
 send:
 	for fd >= 0 && done < b.n && !a.closed.Load() {
 		n, err := sendmmsg(fd, b.msgs[done:b.n])
@@ -239,6 +309,19 @@ send:
 		}
 		if err == unix.EINTR {
 			continue
+		}
+		if err != nil && b.gso && a.gso.Load() &&
+			(err == unix.EIO || err == unix.EINVAL || err == unix.ENOPROTOOPT) {
+			// The kernel rejected UDP_SEGMENT: send the rest as plain
+			// datagrams, and stop packing trains from now on.
+			a.gso.Store(false)
+			a.core.padSegs.Store(false)
+			left := b.segments(done, b.n)
+			if sent := a.sendPlain(fd, b, done); sent < left {
+				drop += uint64(left - sent)
+			}
+			done = b.n
+			break
 		}
 		if err != nil && err != unix.EAGAIN && err != unix.EWOULDBLOCK {
 			b.errs.Add(1)
@@ -259,12 +342,72 @@ send:
 			}
 		}
 	}
-	if left := b.n - done; left > 0 {
-		b.dropped.Add(uint64(left))
+	if left := b.segments(done, b.n); left > 0 {
+		drop += uint64(left)
 	}
-	b.n = 0
-	b.used = 0
-	b.data = b.data[:0]
+	if drop > 0 {
+		b.dropped.Add(drop)
+	}
+	b.reset()
+}
+
+// sendPlain resends messages [from,n) one datagram at a time. It is only
+// reached when the kernel rejects UDP_SEGMENT, and returns how many datagrams
+// the kernel took.
+func (a *LinuxUDPAdapter) sendPlain(fd int, b *txBatch, from int) int {
+	iovs := make([]unix.Iovec, 0, b.segments(from, b.n))
+	names := make([]*byte, 0, cap(iovs))
+	namelens := make([]uint32, 0, cap(iovs))
+	for i := from; i < b.n; i++ {
+		base := (*byte)(unsafe.Pointer(&b.data[b.offs[i]]))
+		l := int(b.iovs[i].Len)
+		for q := 0; q < l; q += protocol.DGramMax {
+			end := min(q+protocol.DGramMax, l)
+			iovs = append(iovs, unix.Iovec{
+				Base: (*byte)(unsafe.Add(unsafe.Pointer(base), q)),
+				Len:  uint64(end - q),
+			})
+			names = append(names, b.msgs[i].Hdr.Name)
+			namelens = append(namelens, b.msgs[i].Hdr.Namelen)
+		}
+	}
+	msgs := make([]unix.Mmsghdr, len(iovs))
+	for i := range msgs {
+		msgs[i].Hdr = unix.Msghdr{
+			Name:    names[i],
+			Namelen: namelens[i],
+			Iov:     &iovs[i],
+			Iovlen:  1,
+		}
+	}
+	done := 0
+	for done < len(msgs) && fd >= 0 && !a.closed.Load() {
+		n, err := sendmmsg(fd, msgs[done:])
+		if err == nil && n > 0 {
+			done += n
+			continue
+		}
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil && err != unix.EAGAIN && err != unix.EWOULDBLOCK {
+			break
+		}
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLOUT}}
+		for !a.closed.Load() {
+			t0 := time.Now()
+			ready, err := unix.Poll(pfd, pollMillis)
+			b.waits.Add(1)
+			b.waitNanos.Add(uint64(time.Since(t0)))
+			if err != nil && err != unix.EINTR {
+				return done
+			}
+			if ready > 0 {
+				break
+			}
+		}
+	}
+	return done
 }
 
 // SendStats returns the datagrams the kernel refused and the sendmmsg errors
