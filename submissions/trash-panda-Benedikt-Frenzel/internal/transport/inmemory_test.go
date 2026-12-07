@@ -199,6 +199,81 @@ func TestOutOfOrderBounded(t *testing.T) {
 	}
 }
 
+// TestOutOfOrderArenaNotOverwritten: a body handed to pending by drainOOO must
+// survive a later out-of-order body buffered from the same datagram.
+func TestOutOfOrderArenaNotOverwritten(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	p2 := protocol.AppendMove(nil, 2, 1, 0)
+	p1 := protocol.AppendMove(nil, 1, 1, 0)
+	p4 := protocol.AppendMove(nil, 4, 1, 0)
+	c.sendData(t, 1, []uint32{2}, [][]byte{p2}, nil)
+	// One datagram: seq 1 closes the gap and hands seq 2 to pending, then
+	// seq 4 is buffered. Its bytes must not land on seq 2's.
+	c.sendData(t, 1, []uint32{1, 4}, [][]byte{p1, p4}, nil)
+
+	evs := a.DrainInbound(nil)
+	if len(evs) != 2 {
+		t.Fatalf("delivered %d events, want 2", len(evs))
+	}
+	if !bytes.Equal(evs[1].Payload, p2[3:]) { // p2 without its u16 len + opcode
+		t.Fatalf("seq 2 payload = %x, want %x (overwritten by seq 4)", evs[1].Payload, p2[3:])
+	}
+}
+
+// TestOutOfOrderArenaCompacts keeps one far-future message buffered while many
+// short gaps open and close: the arena must be reclaimed each time instead of
+// wedging at its bound and silently refusing new bodies.
+func TestOutOfOrderArenaCompacts(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	body := protocol.AppendMove(nil, 0, 1, 0)
+	const future = uint32(40000)
+	c.sendData(t, 1, []uint32{future}, [][]byte{body}, nil)
+
+	sh := &a.shards[sessionSock(c.session)]
+	sh.mu.RLock()
+	s := sh.sessions[c.session]
+	sh.mu.RUnlock()
+
+	seq := uint32(1)
+	// Enough closed gaps to cross maxOOO*RelMax bytes if nothing is reclaimed.
+	for i := 0; i < maxOOO*protocol.RelMax/len(body)+10; i++ {
+		c.sendData(t, 1, []uint32{seq + 1}, [][]byte{body}, nil)
+		c.sendData(t, 1, []uint32{seq}, [][]byte{body}, nil)
+		a.DrainInbound(nil)
+		// The per-tick message budget resets on Tick, not on DrainInbound.
+		a.Tick(time.Unix(0, 0))
+		seq += 2
+	}
+
+	s.mu.Lock()
+	held, arena, head := len(s.ooo), len(s.oooArena), s.ooo[0].seq
+	s.mu.Unlock()
+	if held != 1 || head != future {
+		t.Fatalf("held %d bodies (first seq %d), want just the future seq %d", held, head, future)
+	}
+	if arena > 2*len(body) {
+		t.Fatalf("ooo arena = %d bytes after %d closed gaps, want it compacted near %d", arena, seq/2, len(body))
+	}
+	// Still accepting bodies: the arena is not wedged.
+	c.sendData(t, 1, []uint32{seq + 1}, [][]byte{body}, nil)
+	s.mu.Lock()
+	held = len(s.ooo)
+	s.mu.Unlock()
+	if held != 2 {
+		t.Fatalf("held %d bodies after one more gap, want 2 (arena wedged)", held)
+	}
+}
+
 func TestRelNextNeverDrops(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)

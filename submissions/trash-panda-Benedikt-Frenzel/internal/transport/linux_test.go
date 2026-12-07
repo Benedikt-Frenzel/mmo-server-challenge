@@ -139,6 +139,9 @@ func TestLinuxUDPIntegration(t *testing.T) {
 	if string(data.Unrel) != string(append(state, tickEnd...)) {
 		t.Fatalf("DATA unrel = %x", data.Unrel)
 	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats after a normal send = (%d, %d), want (0, 0)", dropped, errs)
+	}
 
 	// Ack it, then say goodbye.
 	ack, _ := protocol.AppendDataHeader(nil, sid, 2, 0, 2, 0, 1)
@@ -149,6 +152,18 @@ func TestLinuxUDPIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitEvent(t, a, EventDisconnect)
+}
+
+// TestLinuxSendStatsDropped flushes a queued batch while the adapter has no
+// socket: the kernel can take none of it, so the counters must say so.
+func TestLinuxSendStatsDropped(t *testing.T) {
+	a := NewLinuxUDPAdapter(1) // not started: every fd is -1
+	a.emit(0, 0, addrA, protocol.AppendTickEnd(nil, 1, 0, 0, 0, 0, 0))
+	a.FlushWorker(0)
+	dropped, errs := a.SendStats()
+	if dropped != 1 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (1, 0)", dropped, errs)
+	}
 }
 
 func TestLinuxStartOnceAndPorts(t *testing.T) {

@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -103,9 +104,15 @@ func run() error {
 	}
 
 	if cfg.pprofAddr != "" {
+		ln, err := net.Listen("tcp", cfg.pprofAddr)
+		if err != nil {
+			return fmt.Errorf("pprof listen on %s: %w", cfg.pprofAddr, err)
+		}
+		srv := &http.Server{}
+		defer srv.Close()
+		log.Printf("pprof listening on %s", ln.Addr())
 		go func() {
-			log.Printf("pprof listening on %s", cfg.pprofAddr)
-			if err := http.ListenAndServe(cfg.pprofAddr, nil); err != nil {
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("pprof: %v", err)
 			}
 		}()

@@ -20,7 +20,7 @@ go build -o /tmp/trash-panda ./cmd/trash-panda
 /tmp/trash-panda --port 7000 --seed 42 --terrain terrain.txt
 # in another
 ./../../target/release/tide-bot --port 7000 --seed 42 --transport udp \
-  --terrain submissions/trash-panda-Benedikt-Frenzel/terrain.txt --mode check
+  --terrain terrain.txt --mode check
 ./../../target/release/tide-bot ... --mode ramp --start 2000 --step 2000 --step-secs 30 --window 20 --max 16000
 ./../../target/release/tide-bot ... --mode hold --count 12000 --secs 60
 ```

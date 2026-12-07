@@ -566,8 +566,9 @@ func (e *Engine) move() {
 }
 
 func (e *Engine) jumpHotspot(period uint32) {
-	e.hotPeriod = period
-	e.hotspot.Advance()
+	for ; e.hotPeriod < period; e.hotPeriod++ {
+		e.hotspot.Advance()
+	}
 	x, y := e.hotspot.At()
 	for _, s := range e.active {
 		e.rel[s] = protocol.AppendHotspot(e.rel[s], e.tick, x, y, hotspotRadius)

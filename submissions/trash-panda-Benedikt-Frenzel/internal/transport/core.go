@@ -416,7 +416,7 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	}
 
 	pending := c.pending[sock][:0]
-	drop := false
+	drop, oooTook := false, false
 	s.mu.Lock()
 	s.rxBytes.Add(uint32(len(d)))
 	s.ack(data.Ack)
@@ -429,8 +429,11 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 				drop = true
 			}
 			s.recvNext++
-			if !drop && c.drainOOO(s, &pending) {
-				drop = true
+			if !drop {
+				var took bool
+				if drop, took = c.drainOOO(s, &pending); took {
+					oooTook = true
+				}
 			}
 		default:
 			s.bufferOOO(m.Seq, m.Body)
@@ -456,6 +459,15 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	c.pending[sock] = pending[:0]
 	if drop {
 		c.closeSession(s, true)
+		return
+	}
+	// pending has been copied out, so nothing references oooArena any more:
+	// reclaim the bytes of drained bodies now (appending to the arena earlier
+	// could not overwrite them, but never compacting would wedge it).
+	if oooTook {
+		s.mu.Lock()
+		s.compactOOO()
+		s.mu.Unlock()
 	}
 }
 
@@ -503,36 +515,56 @@ func (s *session) bufferOOO(seq uint32, body []byte) {
 	s.oooArena = append(s.oooArena, body...)
 }
 
-// takeOOO removes and returns the buffered body for seq. Order is irrelevant
-// (entries are keyed by seq), so the last entry fills the hole.
+// takeOOO removes the buffered body for seq, shifting the rest left so the
+// entries stay in arena-offset order for compactOOO. The returned body still
+// points into oooArena; the caller must not compact until it is done with it.
 func (s *session) takeOOO(seq uint32) ([]byte, bool) {
 	for i := range s.ooo {
 		if s.ooo[i].seq != seq {
 			continue
 		}
 		m := s.ooo[i]
-		body := s.oooArena[m.off : m.off+m.n]
-		s.ooo[i] = s.ooo[len(s.ooo)-1]
+		copy(s.ooo[i:], s.ooo[i+1:])
 		s.ooo = s.ooo[:len(s.ooo)-1]
-		if len(s.ooo) == 0 {
-			s.oooArena = s.oooArena[:0]
-		}
-		return body, true
+		return s.oooArena[m.off : m.off+m.n], true
 	}
 	return nil, false
 }
 
-func (c *core) drainOOO(s *session, pending *[]pendingFrame) bool {
-	drop := false
+// compactOOO moves the remaining bodies down to offset 0 and trims the arena.
+// Entries are in offset order, so one forward pass is enough. It must only run
+// once no pending payload points into the arena any more.
+func (s *session) compactOOO() {
+	if len(s.ooo) == 0 {
+		s.oooArena = s.oooArena[:0]
+		return
+	}
+	live := int32(0)
+	for i := range s.ooo {
+		m := &s.ooo[i]
+		if m.off != live {
+			copy(s.oooArena[live:], s.oooArena[m.off:m.off+m.n])
+			m.off = live
+		}
+		live += m.n
+	}
+	s.oooArena = s.oooArena[:live]
+}
+
+// drainOOO delivers every contiguous body after the gap just filled. It
+// reports whether the client must be dropped and whether anything was taken
+// from the arena.
+func (c *core) drainOOO(s *session, pending *[]pendingFrame) (drop, took bool) {
 	for {
 		b, ok := s.takeOOO(s.recvNext)
 		if !ok {
-			return drop
+			return drop, took
 		}
+		took = true
 		drop = c.deliver(s, b, pending) || drop
 		s.recvNext++
 		if drop {
-			return drop
+			return drop, took
 		}
 	}
 }
