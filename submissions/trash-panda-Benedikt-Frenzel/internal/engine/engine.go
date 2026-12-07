@@ -298,6 +298,11 @@ func (e *Engine) StepTick(now time.Time) {
 	for _, s := range e.active {
 		e.rel[s] = e.rel[s][:0]
 	}
+	// Move the hotspot before draining input so a player joining on a jump
+	// tick is welcomed with the new position, not the old one and then a jump.
+	if k := e.tick / hotspotEvery; k != e.hotPeriod {
+		e.jumpHotspot(k)
+	}
 	evs := e.tx.DrainInbound(e.inBuf)
 	for i := range evs {
 		ev := &evs[i]
@@ -317,9 +322,6 @@ func (e *Engine) StepTick(now time.Time) {
 		e.sweepPending()
 	}
 	e.move()
-	if k := e.tick / hotspotEvery; k != e.hotPeriod {
-		e.jumpHotspot(k)
-	}
 	e.grid.build(e)
 	e.flushBroadcasts()
 	if e.rules != nil {

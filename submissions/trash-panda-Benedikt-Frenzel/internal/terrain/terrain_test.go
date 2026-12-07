@@ -455,6 +455,17 @@ func TestValidateRejects(t *testing.T) {
 			t.Fatalf("got %v, want a locked hotspot error", err)
 		}
 	})
+	t.Run("no layer 0 cell", func(t *testing.T) {
+		cells := make([]uint8, Grid*Grid)
+		for i := range cells {
+			cells[i] = 2 // every cell is Layer 1 only
+		}
+		m := newMap(cells, 3, 2)
+		err := m.Validate()
+		if err == nil || !strings.Contains(err.Error(), "layer 0") {
+			t.Fatalf("got %v, want a layer-0 error", err)
+		}
+	})
 }
 
 func TestRandomSpawn(t *testing.T) {

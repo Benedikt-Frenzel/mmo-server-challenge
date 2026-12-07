@@ -280,6 +280,16 @@ func (m *Map) Validate() error {
 	if m.Free&1 == 0 {
 		errs = append(errs, "layer 0 must be free (new players spawn on it): the `free` mask needs bit 0")
 	}
+	layer0 := false
+	for _, c := range m.cells {
+		if c&1 != 0 {
+			layer0 = true
+			break
+		}
+	}
+	if !layer0 {
+		errs = append(errs, "no cell allows layer 0, so a new player has nowhere to stand")
+	}
 	if m.Hot&^m.Free != 0 {
 		errs = append(errs, fmt.Sprintf("hotspot layers %X include locked layers (free is %X): the hotspot must be where every new player can go", m.Hot, m.Free))
 	}

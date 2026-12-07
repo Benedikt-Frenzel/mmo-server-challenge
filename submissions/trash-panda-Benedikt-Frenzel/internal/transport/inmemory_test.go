@@ -165,6 +165,44 @@ func TestReliableOutOfOrder(t *testing.T) {
 	}
 }
 
+func TestRelNextNeverDrops(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	frame := func(id uint32) []byte { return protocol.AppendWelcome(nil, id, 0, 0, 0, "bob") }
+	send := func(tick uint32, rel ...[]byte) protocol.Data {
+		t.Helper()
+		tickEnd := protocol.AppendTickEnd(nil, tick, 0, 0, 0, 0, 0)
+		a.SendTickBatch(0, c.session, tick, rel, tickEnd)
+		sent := takeOwned(a)
+		if len(sent) == 0 {
+			t.Fatalf("tick %d sent nothing", tick)
+		}
+		return decodeData(t, sent[0])
+	}
+
+	if got := send(1, frame(1)).RelNext; got != 2 {
+		t.Fatalf("tick 1 rel_next = %d, want 2", got)
+	}
+	// A quiet tick with the message unacked must not move rel_next back.
+	if got := send(2).RelNext; got != 2 {
+		t.Fatalf("quiet tick rel_next = %d, want 2", got)
+	}
+	send(2, frame(2))
+	send(3, frame(3))
+	// Only seq 1 is due again: the partial resend must keep advertising 4.
+	data := send(6)
+	if data.RelNext != 4 {
+		t.Fatalf("partial resend rel_next = %d, want 4", data.RelNext)
+	}
+	if len(data.Rel) != 1 || data.Rel[0].Seq != 1 {
+		t.Fatalf("partial resend rel = %+v, want just seq 1", data.Rel)
+	}
+}
+
 func TestBacklogDrop(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)
@@ -256,6 +294,113 @@ func TestMalformedCoreFrameDrops(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("malformed core frame: no BYE sent")
+	}
+}
+
+func TestAdmissionCap(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	a.SetMaxSessions(1)
+	t0 := time.Unix(1_000_000, 0)
+	a.Tick(t0)
+
+	c1 := newTestClient(a, addrA, 1)
+	c1.hello(t)
+	c1.connect(t)
+
+	c2 := newTestClient(a, addrB, 2)
+	c2.hello(t)
+	c2.inject(protocol.AppendConnect(nil, c2.nonce, c2.cookie))
+	if sent := a.TakeSent(nil); len(sent) != 0 {
+		t.Fatalf("CONNECT over the cap got %d replies, want none", len(sent))
+	}
+	if n := a.sessionCount(); n != 1 {
+		t.Fatalf("%d sessions over a cap of 1", n)
+	}
+
+	// A slot freed by a disconnect admits the waiting client.
+	c1.bye(t)
+	a.Tick(t0.Add(50 * time.Millisecond)) // sweeps the killed session
+	c2.connect(t)
+	if n := a.sessionCount(); n != 1 {
+		t.Fatalf("%d sessions after the slot was freed, want 1", n)
+	}
+}
+
+func TestInboundShardOverflowDropsWithoutAck(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	body := protocol.AppendFrame(nil, protocol.ExtChat, make([]byte, 100))
+	a.core.inBytesMax = 64
+	c.sendData(t, 1, []uint32{1}, [][]byte{body}, nil)
+	if evs := a.DrainInbound(nil); len(evs) != 0 {
+		t.Fatalf("overflowing datagram delivered %d events", len(evs))
+	}
+
+	// The reliable seq was not acked: with room again the resend is still
+	// fresh and is delivered.
+	a.core.inBytesMax = inBytesMax
+	c.sendData(t, 1, []uint32{1}, [][]byte{body}, nil)
+	evs := a.DrainInbound(nil)
+	if len(evs) != 1 || evs[0].Kind != EventMessage || evs[0].Opcode != protocol.ExtChat {
+		t.Fatalf("resend after overflow = %+v, want the CHAT message", evs)
+	}
+}
+
+func TestClientDataUnrelTailValidation(t *testing.T) {
+	bad := map[string][]byte{
+		"core frame":          protocol.AppendMove(nil, 1, 1, 0),
+		"incomplete":          {0x20, 0x00, protocol.ExtChat},
+		"garbage after frame": append(protocol.AppendEmote(nil, 1), 1, 2),
+	}
+	for name, tail := range bad {
+		t.Run(name, func(t *testing.T) {
+			a := NewInMemoryAdapter(1)
+			c := newTestClient(a, addrA, 1)
+			c.hello(t)
+			c.connect(t)
+			a.DrainInbound(nil)
+			c.sendData(t, 1, nil, nil, tail)
+			if evs := a.DrainInbound(nil); !hasEvent(evs, EventDisconnect) {
+				t.Fatalf("bad unreliable tail did not disconnect: %+v", evs)
+			}
+		})
+	}
+	t.Run("extension with padding", func(t *testing.T) {
+		a := NewInMemoryAdapter(1)
+		c := newTestClient(a, addrA, 1)
+		c.hello(t)
+		c.connect(t)
+		a.DrainInbound(nil)
+		c.sendData(t, 1, nil, nil, append(protocol.AppendEmote(nil, 1), 0, 0, 0))
+		evs := a.DrainInbound(nil)
+		if len(evs) != 1 || evs[0].Kind != EventMessage || evs[0].Opcode != protocol.ExtEmote {
+			t.Fatalf("padded extension tail = %+v, want the EMOTE message", evs)
+		}
+	})
+}
+
+func TestMalformedReliableBodyDrops(t *testing.T) {
+	cases := map[string][]byte{
+		"truncated frame": {10, 0, protocol.OpMove, 1},
+		"trailing bytes":  append(protocol.AppendMove(nil, 1, 1, 0), 0xFF, 0),
+	}
+	for name, bad := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := NewInMemoryAdapter(1)
+			c := newTestClient(a, addrA, 1)
+			c.hello(t)
+			c.connect(t)
+			a.DrainInbound(nil)
+			// seq 2 arrives out of order: it must be validated before buffering.
+			c.sendData(t, 1, []uint32{2}, [][]byte{bad}, nil)
+			if evs := a.DrainInbound(nil); !hasEvent(evs, EventDisconnect) {
+				t.Fatalf("malformed reliable body did not disconnect: %+v", evs)
+			}
+		})
 	}
 }
 
@@ -396,6 +541,87 @@ func TestMultiDatagramSnapshot(t *testing.T) {
 	}
 	if seenTickEnd != 1 || lastFrame != protocol.OpTickEnd {
 		t.Fatalf("TICK_END seen %d times, last frame %#x", seenTickEnd, lastFrame)
+	}
+}
+
+// TestLargeReliableBurstKeepsTickEnd floods the reliable lane with more due
+// chunks than the datagram budget can carry next to a large snapshot: the
+// snapshot (TICK_END included) must still go out whole, and the excess chunks
+// must wait for the next tick.
+func TestLargeReliableBurstKeepsTickEnd(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
+	rel := make([][]byte, 254)
+	for i := range rel {
+		rel[i] = big
+	}
+	var recs []byte
+	for i := 0; i < 300; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	state := protocol.AppendState(nil, 7, recs)
+	tickEnd := protocol.AppendTickEnd(nil, 7, 0, 1, 2, 0, 0)
+
+	a.SendTickBatch(0, c.session, 7, rel, append(state, tickEnd...))
+	sent := takeOwned(a)
+	if len(sent) != maxSegs {
+		t.Fatalf("snapshot took %d datagrams, want %d", len(sent), maxSegs)
+	}
+	var relSeqs []uint32
+	stateRecs, tickEnds := 0, 0
+	var lastOp uint8
+	for i, dg := range sent {
+		data := decodeData(t, dg)
+		if data.Seg != uint8(i) || data.NSeg != uint8(len(sent)) {
+			t.Fatalf("datagram %d seg/nseg = %d/%d, want %d/%d", i, data.Seg, data.NSeg, i, len(sent))
+		}
+		if data.RelNext != 253 {
+			t.Fatalf("datagram %d rel_next = %d, want 253 (last sent + 1)", i, data.RelNext)
+		}
+		for _, r := range data.Rel {
+			relSeqs = append(relSeqs, r.Seq)
+		}
+		for p := 0; p < len(data.Unrel); {
+			f, n, err := protocol.DecodeFrame(data.Unrel[p:])
+			if err != nil {
+				t.Fatalf("datagram %d unrel frame: %v", i, err)
+			}
+			switch f.Opcode {
+			case protocol.OpState:
+				stateRecs += len(f.Payload[6:]) / protocol.StateRecordSize
+			case protocol.OpTickEnd:
+				tickEnds++
+			}
+			lastOp = f.Opcode
+			p += n
+		}
+	}
+	if tickEnds != 1 || lastOp != protocol.OpTickEnd {
+		t.Fatalf("TICK_END seen %d times, last frame %#x", tickEnds, lastOp)
+	}
+	if stateRecs != 300 {
+		t.Fatalf("STATE records = %d, want 300", stateRecs)
+	}
+	if len(relSeqs) != 252 || relSeqs[len(relSeqs)-1] != 252 {
+		t.Fatalf("sent %d reliable chunks, want the first 252", len(relSeqs))
+	}
+
+	// The carried chunks are next tick's first reliable messages.
+	a.SendTickBatch(0, c.session, 8, nil, tickEnd)
+	sent = takeOwned(a)
+	var next []uint32
+	for _, dg := range sent {
+		for _, r := range decodeData(t, dg).Rel {
+			next = append(next, r.Seq)
+		}
+	}
+	if len(next) != 2 || next[0] != 253 || next[1] != 254 {
+		t.Fatalf("next tick reliable seqs = %v, want [253 254]", next)
 	}
 }
 
