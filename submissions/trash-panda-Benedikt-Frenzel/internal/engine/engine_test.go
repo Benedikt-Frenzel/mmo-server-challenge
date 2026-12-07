@@ -1,0 +1,917 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"math"
+	"testing"
+	"time"
+
+	"trash-panda/internal/protocol"
+	"trash-panda/internal/terrain"
+	"trash-panda/internal/transport"
+)
+
+// ---------------------------------------------------------------- helpers
+
+// testClient drives the client half of the UDP protocol against an
+// InMemoryAdapter, exactly like tide-bot's ClientConn does.
+type testClient struct {
+	tb       testing.TB
+	a        *transport.InMemoryAdapter
+	sock     int
+	addr     transport.Addr
+	nonce    uint64
+	cookie   uint64
+	session  uint32
+	nextSeq  uint32
+	recvNext uint32
+	ack      []byte
+}
+
+func newTestClient(tb testing.TB, a *transport.InMemoryAdapter, sock int, port uint16, nonce uint64) *testClient {
+	return &testClient{
+		tb:       tb,
+		a:        a,
+		sock:     sock,
+		addr:     transport.Addr{IP: [4]byte{127, 0, 0, 1}, Port: port},
+		nonce:    nonce,
+		nextSeq:  1,
+		recvNext: 1,
+	}
+}
+
+func (c *testClient) inject(d []byte) { c.a.Inject(c.sock, c.addr, d) }
+
+func (c *testClient) hello() {
+	c.inject(protocol.AppendHello(nil, c.nonce))
+	sent := c.a.TakeSent(nil)
+	if len(sent) != 1 {
+		c.tb.Fatalf("HELLO got %d replies, want 1", len(sent))
+	}
+	n, cookie, err := protocol.DecodeChallenge(sent[0].Data)
+	if err != nil || n != c.nonce {
+		c.tb.Fatalf("CHALLENGE nonce %#x, %v; want %#x", n, err, c.nonce)
+	}
+	c.cookie = cookie
+}
+
+func (c *testClient) connect() {
+	c.inject(protocol.AppendConnect(nil, c.nonce, c.cookie))
+	sent := c.a.TakeSent(nil)
+	if len(sent) != 1 {
+		c.tb.Fatalf("CONNECT got %d replies, want 1", len(sent))
+	}
+	n, sid, err := protocol.DecodeAccept(sent[0].Data)
+	if err != nil || n != c.nonce || sid == 0 {
+		c.tb.Fatalf("ACCEPT nonce %#x session %d, %v", n, sid, err)
+	}
+	c.session = sid
+}
+
+// send queues whole frames as one reliable message.
+func (c *testClient) send(frames ...[]byte) {
+	var body []byte
+	for _, f := range frames {
+		body = append(body, f...)
+	}
+	d, at := protocol.AppendDataHeader(nil, c.session, c.recvNext, 0, c.nextSeq, 0, 1)
+	d = protocol.AppendRel(d, c.nextSeq, body)
+	protocol.SetNRel(d, at, 1)
+	c.nextSeq++
+	c.inject(d)
+}
+
+// keepalive acks everything the server sent this tick and sends an empty DATA
+// so the session never idles out.
+func (c *testClient) keepalive(sent [][]byte) {
+	next := c.recvNext
+	for _, dg := range sent {
+		if len(dg) < protocol.DataHdr || dg[0] != protocol.KindData {
+			continue
+		}
+		data, err := protocol.DecodeData(dg, nil)
+		if err != nil || data.Session != c.session {
+			continue
+		}
+		if data.RelNext > next {
+			next = data.RelNext
+		}
+	}
+	c.recvNext = next
+	d, at := protocol.AppendDataHeader(nil, c.session, c.recvNext, 0, c.nextSeq, 0, 1)
+	protocol.SetNRel(d, at, 0)
+	c.inject(d)
+}
+
+// ackDatagram builds a reusable DATA that acknowledges everything sent so far.
+func (c *testClient) ackDatagram() []byte {
+	d, at := protocol.AppendDataHeader(nil, c.session, ^uint32(0), 0, c.nextSeq, 0, 1)
+	protocol.SetNRel(d, at, 0)
+	return d
+}
+
+type gotFrame struct {
+	session uint32
+	op      uint8
+	payload []byte
+}
+
+func takeOwned(a *transport.InMemoryAdapter) [][]byte {
+	sent := a.TakeSent(nil)
+	out := make([][]byte, len(sent))
+	for i := range sent {
+		out[i] = append([]byte(nil), sent[i].Data...)
+	}
+	return out
+}
+
+func decodeSent(tb testing.TB, sent [][]byte) []gotFrame {
+	var out []gotFrame
+	for _, dg := range sent {
+		if len(dg) < protocol.DataHdr || dg[0] != protocol.KindData {
+			continue
+		}
+		data, err := protocol.DecodeData(dg, nil)
+		if err != nil {
+			tb.Fatalf("DecodeData: %v", err)
+		}
+		add := func(buf []byte) {
+			for p := 0; p < len(buf); {
+				f, n, err := protocol.DecodeFrame(buf[p:])
+				if err != nil {
+					tb.Fatalf("DecodeFrame: %v", err)
+				}
+				out = append(out, gotFrame{session: data.Session, op: f.Opcode, payload: append([]byte(nil), f.Payload...)})
+				p += n
+			}
+		}
+		for _, r := range data.Rel {
+			add(r.Body)
+		}
+		add(data.Unrel)
+	}
+	return out
+}
+
+type harness struct {
+	t       *testing.T
+	e       *Engine
+	a       *transport.InMemoryAdapter
+	m       *terrain.Map
+	now     time.Time
+	clients []*testClient
+}
+
+func newHarness(t *testing.T) *harness {
+	return newHarnessWorkers(t, 1)
+}
+
+func newHarnessWorkers(t *testing.T, workers int) *harness {
+	t.Helper()
+	m := terrain.Generate(1)
+	a := transport.NewInMemoryAdapter(workers)
+	e := New(Config{MaxPlayers: 32, Workers: workers, HotspotSeed: 42}, m, a, nil)
+	h := &harness{t: t, e: e, a: a, m: m, now: time.Unix(1_000_000, 0)}
+	a.Tick(h.now)
+	return h
+}
+
+func (h *harness) addClient() *testClient {
+	i := len(h.clients)
+	c := newTestClient(h.t, h.a, i%transport.MaxPorts, uint16(40000+i), uint64(i+1))
+	c.hello()
+	c.connect()
+	h.clients = append(h.clients, c)
+	return c
+}
+
+// step advances one tick and returns every frame sent, tagged by session.
+func (h *harness) step() []gotFrame {
+	h.e.StepTick(h.now)
+	h.now = h.now.Add(50 * time.Millisecond)
+	sent := takeOwned(h.a)
+	frames := decodeSent(h.t, sent)
+	for _, c := range h.clients {
+		c.keepalive(sent)
+	}
+	return frames
+}
+
+// join handshakes a client, sends HELLO and runs the join tick.
+func (h *harness) join(c *testClient) {
+	c.send(protocol.AppendHelloFrame(nil, "panda"))
+	h.step()
+}
+
+func (h *harness) slot(c *testClient) int32 {
+	h.t.Helper()
+	s, ok := h.e.slotOf.get(c.session)
+	if !ok {
+		h.t.Fatalf("session %d has no slot", c.session)
+	}
+	return s
+}
+
+func (h *harness) setPos(c *testClient, x, y float32) {
+	s := h.slot(c)
+	h.e.x[s], h.e.y[s] = x, y
+}
+
+func framesFor(fs []gotFrame, session uint32) []gotFrame {
+	out := fs[:0:0]
+	for _, f := range fs {
+		if f.session == session {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func opsOf(fs []gotFrame) []uint8 {
+	out := make([]uint8, len(fs))
+	for i, f := range fs {
+		out[i] = f.op
+	}
+	return out
+}
+
+func findOp(fs []gotFrame, op uint8) (gotFrame, bool) {
+	for _, f := range fs {
+		if f.op == op {
+			return f, true
+		}
+	}
+	return gotFrame{}, false
+}
+
+func countOp(fs []gotFrame, op uint8) int {
+	n := 0
+	for _, f := range fs {
+		if f.op == op {
+			n++
+		}
+	}
+	return n
+}
+
+func wantReject(t *testing.T, fs []gotFrame, op, reason uint8) {
+	t.Helper()
+	for _, f := range fs {
+		if f.op == protocol.OpReject && len(f.payload) == 2 && f.payload[0] == op && f.payload[1] == reason {
+			return
+		}
+	}
+	t.Fatalf("no REJECT(%#x, %d); frames %v", op, reason, opsOf(fs))
+}
+
+func stateIDs(payload []byte) []uint32 {
+	n := int(binary.LittleEndian.Uint16(payload[4:]))
+	out := make([]uint32, n)
+	for i := 0; i < n; i++ {
+		out[i] = binary.LittleEndian.Uint32(payload[6+i*protocol.StateRecordSize:])
+	}
+	return out
+}
+
+func leaveIDs(payload []byte) []uint32 {
+	n := int(binary.LittleEndian.Uint16(payload[4:]))
+	out := make([]uint32, n)
+	for i := 0; i < n; i++ {
+		out[i] = binary.LittleEndian.Uint32(payload[6+i*4:])
+	}
+	return out
+}
+
+func stateHas(fs []gotFrame, id uint32) bool {
+	for _, f := range fs {
+		if f.op == protocol.OpState {
+			for _, got := range stateIDs(f.payload) {
+				if got == id {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func centre(c, r int) (float32, float32) {
+	return (float32(c) + 0.5) * terrain.CellSize, (float32(r) + 0.5) * terrain.CellSize
+}
+
+func findCell(m *terrain.Map, pred func(mask uint8) bool) (int, int, bool) {
+	for r := 0; r < terrain.Grid; r++ {
+		for c := 0; c < terrain.Grid; c++ {
+			if pred(m.Mask(c, r)) {
+				return c, r, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// ---------------------------------------------------------------- tests
+
+func TestJoinFlow(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	c.send(protocol.AppendHelloFrame(nil, "panda"))
+	frames := framesFor(h.step(), c.session)
+	if len(frames) != 3 || frames[0].op != protocol.OpWelcome || frames[1].op != protocol.OpHotspot || frames[2].op != protocol.OpTickEnd {
+		t.Fatalf("join frames = %v, want [WELCOME HOTSPOT TICK_END]", opsOf(frames))
+	}
+	w := frames[0].payload
+	id := binary.LittleEndian.Uint32(w[0:])
+	tick := binary.LittleEndian.Uint32(w[4:])
+	x := math.Float32frombits(binary.LittleEndian.Uint32(w[8:]))
+	y := math.Float32frombits(binary.LittleEndian.Uint32(w[12:]))
+	if id != h.e.id[h.slot(c)] || tick != 0 {
+		t.Fatalf("WELCOME id %d tick %d", id, tick)
+	}
+	if !h.m.Allows(x, y, 0) {
+		t.Fatalf("spawn (%v, %v) is not on layer-0 ground", x, y)
+	}
+	hp := frames[1].payload
+	hx := math.Float32frombits(binary.LittleEndian.Uint32(hp[4:]))
+	hy := math.Float32frombits(binary.LittleEndian.Uint32(hp[8:]))
+	wantX, wantY := h.m.HotspotAt(42, 0)
+	if hx != wantX || hy != wantY {
+		t.Fatalf("HOTSPOT = (%v, %v), want (%v, %v)", hx, hy, wantX, wantY)
+	}
+
+	// An idle tick sends only TICK_END.
+	if fs := framesFor(h.step(), c.session); len(fs) != 1 || fs[0].op != protocol.OpTickEnd {
+		t.Fatalf("idle tick frames = %v, want [TICK_END]", opsOf(fs))
+	}
+}
+
+func TestRunStopsOnContext(t *testing.T) {
+	h := newHarness(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := h.e.Run(ctx); err != context.Canceled {
+		t.Fatalf("Run = %v, want context.Canceled", err)
+	}
+}
+
+func TestMoveBeforeHelloDropsSession(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	c.send(protocol.AppendMove(nil, 1, 1, 0))
+	h.e.StepTick(h.now)
+	sent := takeOwned(h.a)
+	if _, ok := h.e.slotOf.get(c.session); ok {
+		t.Fatal("session without HELLO was not dropped")
+	}
+	found := false
+	for _, dg := range sent {
+		if _, err := protocol.DecodeBye(dg); err == nil {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no BYE for a session that sent MOVE before HELLO")
+	}
+}
+
+func TestVisibilityNearEveryTick(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 1030, 1000 // 30 units: near
+
+	idB := h.e.id[sb]
+	infoSeen := 0
+	for i := 0; i < 6; i++ {
+		fs := framesFor(h.step(), a.session)
+		if !stateHas(fs, idB) {
+			t.Fatalf("tick %d: near player not in STATE every tick", i)
+		}
+		infoSeen += countOp(fs, protocol.OpInfo)
+		if i == 0 {
+			if len(fs) == 0 || fs[0].op != protocol.OpInfo {
+				t.Fatalf("tick 0 frames %v, want INFO before first STATE", opsOf(fs))
+			}
+		}
+	}
+	if infoSeen != 1 {
+		t.Fatalf("INFO sent %d times, want exactly once on entry", infoSeen)
+	}
+}
+
+func TestVisibilityFarStagger(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 1100, 1000 // 100 units: far ring
+
+	idB := h.e.id[sb]
+	entry := -1
+	for i := 0; i < 9; i++ {
+		tick := h.e.tick
+		fs := framesFor(h.step(), a.session)
+		if entry < 0 {
+			if stateHas(fs, idB) {
+				entry = int(tick)
+			}
+			continue
+		}
+		due := (tick+idB)%farEvery == 0
+		if got := stateHas(fs, idB); got != due {
+			t.Fatalf("tick %d (id %d): far STATE sent = %v, want %v", tick, idB, got, due)
+		}
+	}
+	if entry < 0 {
+		t.Fatal("far player never entered view")
+	}
+}
+
+func TestVisibilityLeaveBeyondAndDisconnect(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 1020, 1000
+
+	idB := h.e.id[sb]
+	h.step() // enter view
+
+	// Beyond the 155-unit keep radius: LEAVE.
+	h.e.x[sb] = 1200
+	fs := framesFor(h.step(), a.session)
+	leave, ok := findOp(fs, protocol.OpLeave)
+	if !ok {
+		t.Fatalf("no LEAVE after moving beyond 155: %v", opsOf(fs))
+	}
+	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idB {
+		t.Fatalf("LEAVE ids = %v, want [%d]", ids, idB)
+	}
+
+	// Back in view, then disconnect: LEAVE again.
+	h.e.x[sb] = 1020
+	h.step()
+	b.inject(protocol.AppendBye(nil, b.session))
+	fs = framesFor(h.step(), a.session)
+	leave, ok = findOp(fs, protocol.OpLeave)
+	if !ok {
+		t.Fatalf("no LEAVE on disconnect: %v", opsOf(fs))
+	}
+	if ids := leaveIDs(leave.payload); len(ids) != 1 || ids[0] != idB {
+		t.Fatalf("disconnect LEAVE ids = %v, want [%d]", ids, idB)
+	}
+	if _, ok := h.e.slotOf.get(b.session); ok {
+		t.Fatal("disconnected session still mapped")
+	}
+}
+
+func TestMovementParity(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	s := h.slot(c)
+	h.e.x[s], h.e.y[s] = 5000, 5000
+	h.e.dx[s], h.e.dy[s] = 0, 0
+
+	c.send(protocol.AppendMove(nil, 9, 3, 4))
+	dx, dy := unitDir(3, 4)
+	if dx != 0.6 || dy != 0.8 {
+		t.Fatalf("unitDir(3,4) = (%v, %v), want (0.6, 0.8)", dx, dy)
+	}
+
+	wantX, wantY := float32(5000), float32(5000)
+	for i := 0; i < 10; i++ {
+		wantX, wantY = h.m.Step(wantX, wantY, dx, dy, 0)
+		fs := framesFor(h.step(), c.session)
+		te, ok := findOp(fs, protocol.OpTickEnd)
+		if !ok {
+			t.Fatalf("tick %d: no TICK_END", i)
+		}
+		if got := binary.LittleEndian.Uint32(te.payload[4:]); got != 9 {
+			t.Fatalf("TICK_END lastMoveSeq = %d, want 9", got)
+		}
+		gotX := math.Float32frombits(binary.LittleEndian.Uint32(te.payload[8:]))
+		gotY := math.Float32frombits(binary.LittleEndian.Uint32(te.payload[12:]))
+		if h.e.x[s] != wantX || h.e.y[s] != wantY || gotX != wantX || gotY != wantY {
+			t.Fatalf("tick %d: pos (%v, %v) / TICK_END (%v, %v), want (%v, %v)",
+				i, h.e.x[s], h.e.y[s], gotX, gotY, wantX, wantY)
+		}
+	}
+
+	// Edge clamp and stop.
+	h.e.x[s], h.e.y[s] = 9999, 5000
+	c.send(protocol.AppendMove(nil, 10, 1, 0))
+	h.step()
+	if h.e.x[s] != 10000 {
+		t.Fatalf("x = %v at the world edge, want 10000", h.e.x[s])
+	}
+	c.send(protocol.AppendMove(nil, 11, 0, 0))
+	h.step()
+	stopX, stopY := h.e.x[s], h.e.y[s]
+	h.step()
+	if h.e.x[s] != stopX || h.e.y[s] != stopY {
+		t.Fatal("MOVE 0,0 did not stop the player")
+	}
+}
+
+func TestCleanName(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"panda", "panda"},
+		{"  trash panda  ", "trash panda"},
+		{"bad!name?", "badname"},
+		{"", "raccoon7"},
+		{"   ", "raccoon7"},
+		{"sixteen bytes ok", "sixteen bytes ok"}, // 16 bytes
+		{"this name is far too long", "raccoon7"},
+	}
+	for _, tc := range cases {
+		payload := append([]byte{byte(len(tc.in))}, tc.in...)
+		if got := cleanName(payload, 7); got != tc.want {
+			t.Errorf("cleanName(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestUnitDirEdges(t *testing.T) {
+	cases := []struct {
+		dx, dy float32
+		wx, wy float32
+	}{
+		{0, 0, 0, 0},
+		{1, 0, 1, 0},
+		{0, -2, 0, -1},
+		{float32(math.Inf(1)), 0, 0, 0},
+		{float32(math.NaN()), 1, 0, 0},
+		{1e-8, 0, 0, 0},
+	}
+	for _, tc := range cases {
+		x, y := unitDir(tc.dx, tc.dy)
+		if x != tc.wx || y != tc.wy {
+			t.Errorf("unitDir(%v, %v) = (%v, %v), want (%v, %v)", tc.dx, tc.dy, x, y, tc.wx, tc.wy)
+		}
+	}
+}
+
+func TestUseCooldownRewardAndBalance(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	s := h.slot(c)
+
+	c.send(protocol.AppendUse(nil, 7))
+	fs := framesFor(h.step(), c.session)
+	res, ok := findOp(fs, protocol.OpResult)
+	if !ok {
+		t.Fatalf("no RESULT: %v", opsOf(fs))
+	}
+	seq := binary.LittleEndian.Uint32(res.payload[0:])
+	outcome := binary.LittleEndian.Uint16(res.payload[4:])
+	balance := binary.LittleEndian.Uint64(res.payload[6:])
+	if seq != 7 {
+		t.Fatalf("RESULT seq = %d, want 7", seq)
+	}
+	if outcome >= uint16(len(useWeights)) {
+		t.Fatalf("outcome %d out of table", outcome)
+	}
+	if balance != useRewards[outcome] || h.e.balance[s] != balance || h.e.caps[s] != balance {
+		t.Fatalf("balance %d (engine %d, caps %d), want reward %d", balance, h.e.balance[s], h.e.caps[s], useRewards[outcome])
+	}
+
+	// On cooldown for the next 19 ticks.
+	for i := 1; i < useCooldown; i++ {
+		c.send(protocol.AppendUse(nil, uint32(100+i)))
+		fs := framesFor(h.step(), c.session)
+		wantReject(t, fs, protocol.OpUse, rejectTooSoon)
+		if countOp(fs, protocol.OpResult) != 0 {
+			t.Fatalf("tick %d: RESULT inside the cooldown", i)
+		}
+	}
+	// Exactly 20 ticks later it is accepted again.
+	c.send(protocol.AppendUse(nil, 99))
+	fs = framesFor(h.step(), c.session)
+	res, ok = findOp(fs, protocol.OpResult)
+	if !ok {
+		t.Fatalf("no RESULT after the cooldown: %v", opsOf(fs))
+	}
+	outcome2 := binary.LittleEndian.Uint16(res.payload[4:])
+	balance2 := binary.LittleEndian.Uint64(res.payload[6:])
+	if balance2 != balance+useRewards[outcome2] || h.e.balance[s] != balance2 {
+		t.Fatalf("balance after second use = %d, want %d", balance2, balance+useRewards[outcome2])
+	}
+	if h.e.balance[s] < balance {
+		t.Fatal("Core Balance decreased")
+	}
+}
+
+func TestUseOddsTable(t *testing.T) {
+	rng := terrain.SplitMix64{State: 12345}
+	const draws = 200000
+	counts := make([]int, len(useWeights))
+	for i := 0; i < draws; i++ {
+		outcome, reward := rollUse(rng.Below(useTotalWeight))
+		if reward != useRewards[outcome] {
+			t.Fatalf("outcome %d got reward %d, want %d", outcome, reward, useRewards[outcome])
+		}
+		counts[outcome]++
+	}
+	for i, w := range useWeights {
+		p := float64(w) / useTotalWeight
+		want := p * draws
+		sigma := math.Sqrt(draws * p * (1 - p))
+		if math.Abs(float64(counts[i])-want) > 5*sigma {
+			t.Errorf("outcome %d: %d draws, want %.0f ± %.0f", i, counts[i], want, 5*sigma)
+		}
+	}
+}
+
+func TestLayerRules(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	s := h.slot(c)
+
+	only0C, only0R, ok := findCell(h.m, func(mask uint8) bool { return mask == 1 })
+	if !ok {
+		t.Fatal("no layer-0-only cell")
+	}
+	x, y := centre(only0C, only0R)
+	h.e.x[s], h.e.y[s] = x, y
+	c.send(protocol.AppendLayer(nil, 1, 1))
+	wantReject(t, framesFor(h.step(), c.session), protocol.OpLayer, rejectLayer)
+
+	lockedC, lockedR, ok := findCell(h.m, func(mask uint8) bool { return mask&5 == 5 }) // manhole: layers 0+2
+	if !ok {
+		t.Fatal("no manhole cell")
+	}
+	x, y = centre(lockedC, lockedR)
+	h.e.x[s], h.e.y[s] = x, y
+	c.send(protocol.AppendLayer(nil, 2, 2))
+	wantReject(t, framesFor(h.step(), c.session), protocol.OpLayer, rejectLayerLocked)
+
+	hedgeC, hedgeR, ok := findCell(h.m, func(mask uint8) bool { return mask&2 != 0 })
+	if !ok {
+		t.Fatal("no hedge cell")
+	}
+	x, y = centre(hedgeC, hedgeR)
+	h.e.x[s], h.e.y[s] = x, y
+	c.send(protocol.AppendLayer(nil, 3, 1))
+	fs := framesFor(h.step(), c.session)
+	if countOp(fs, protocol.OpReject) != 0 || h.e.layer[s] != 1 {
+		t.Fatalf("free layer switch failed: layer %d frames %v", h.e.layer[s], opsOf(fs))
+	}
+	te, _ := findOp(fs, protocol.OpTickEnd)
+	if te.payload[17] != 1 {
+		t.Fatalf("TICK_END layer = %d, want 1", te.payload[17])
+	}
+
+	// Same layer again is a no-op.
+	c.send(protocol.AppendLayer(nil, 4, 1))
+	fs = framesFor(h.step(), c.session)
+	if countOp(fs, protocol.OpReject) != 0 {
+		t.Fatalf("same-layer LAYER rejected: %v", opsOf(fs))
+	}
+}
+
+func TestLayerAppliedBeforeMovement(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+	s := h.slot(c)
+	h.e.dx[s], h.e.dy[s] = 0, 0
+
+	// A park rim cell (layers 0+1) whose east neighbour is hedge-only (layer 1).
+	found := false
+	var cx, cy int
+	for r := 0; r < terrain.Grid && !found; r++ {
+		for col := 0; col < terrain.Grid-1; col++ {
+			if h.m.Mask(col, r)&3 == 3 && h.m.Mask(col+1, r)&1 == 0 && h.m.Mask(col+1, r)&2 != 0 {
+				cx, cy, found = col, r, true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no rim cell next to hedge-only cell")
+	}
+	x := float32(cx+1)*terrain.CellSize - 1
+	y := (float32(cy) + 0.5) * terrain.CellSize
+	h.e.x[s], h.e.y[s] = x, y
+
+	// Without the switch layer 0 cannot enter the hedge: no move.
+	c.send(protocol.AppendMove(nil, 1, 1, 0))
+	h.step()
+	if h.e.x[s] != x {
+		t.Fatalf("layer 0 moved into the hedge: x = %v, want %v", h.e.x[s], x)
+	}
+
+	// MOVE then LAYER in the same tick: the switch applies before movement.
+	h.e.x[s], h.e.y[s] = x, y
+	c.send(protocol.AppendMove(nil, 2, 1, 0), protocol.AppendLayer(nil, 3, 1))
+	h.step()
+	wantX, wantY := h.m.Step(x, y, 1, 0, 1)
+	if h.e.x[s] != wantX || h.e.y[s] != wantY || h.e.x[s] == x {
+		t.Fatalf("after LAYER+MOVE pos = (%v, %v), want (%v, %v)", h.e.x[s], h.e.y[s], wantX, wantY)
+	}
+	if h.e.layer[s] != 1 {
+		t.Fatalf("layer = %d, want 1", h.e.layer[s])
+	}
+}
+
+func TestHotspotBroadcastAt1200(t *testing.T) {
+	h := newHarness(t)
+	c := h.addClient()
+	h.join(c)
+
+	wantX, wantY := h.m.HotspotAt(42, 1)
+	found := false
+	for i := 0; i < hotspotEvery+5 && !found; i++ {
+		for _, f := range framesFor(h.step(), c.session) {
+			if f.op != protocol.OpHotspot {
+				continue
+			}
+			tick := binary.LittleEndian.Uint32(f.payload[0:])
+			x := math.Float32frombits(binary.LittleEndian.Uint32(f.payload[4:]))
+			y := math.Float32frombits(binary.LittleEndian.Uint32(f.payload[8:]))
+			radius := math.Float32frombits(binary.LittleEndian.Uint32(f.payload[12:]))
+			if tick == hotspotEvery {
+				if x != wantX || y != wantY || radius != hotspotRadius {
+					t.Fatalf("HOTSPOT(1200) = (%v, %v, %v), want (%v, %v, %v)", x, y, radius, wantX, wantY, hotspotRadius)
+				}
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no HOTSPOT broadcast at tick 1200")
+	}
+}
+
+func TestParallelFanout(t *testing.T) {
+	h := newHarnessWorkers(t, 4)
+	const n = 8
+	cs := make([]*testClient, n)
+	for i := range cs {
+		cs[i] = h.addClient()
+		h.join(cs[i])
+	}
+	// Cluster half of them, scatter the rest.
+	for i, c := range cs {
+		s := h.slot(c)
+		if i < 4 {
+			h.e.x[s], h.e.y[s] = 2000+float32(i)*20, 2000
+		} else {
+			h.e.x[s], h.e.y[s] = float32(i)*1000, 5000
+		}
+		h.e.vis[s] = h.e.vis[s][:0]
+	}
+	for tick := 0; tick < 8; tick++ {
+		fs := h.step()
+		for _, c := range cs {
+			if countOp(framesFor(fs, c.session), protocol.OpTickEnd) != 1 {
+				t.Fatalf("tick %d: client %d missing its TICK_END", tick, c.session)
+			}
+		}
+	}
+	// The clustered near players all see each other.
+	id := h.e.id[h.slot(cs[0])]
+	fs := framesFor(h.step(), cs[0].session)
+	if !stateHas(fs, h.e.id[h.slot(cs[1])]) {
+		t.Fatalf("near player %d missing from STATE: %v", id, opsOf(fs))
+	}
+}
+
+type recordRules struct {
+	joins, uses, ticks int
+	extOp              uint8
+	extPayload         []byte
+}
+
+func (r *recordRules) OnPlayerJoin(p *PlayerExt) {
+	r.joins++
+	p.UnlockedLayerMask |= 4
+}
+
+func (r *recordRules) OnUseReward(p *PlayerExt, outcome uint16, reward uint64) {
+	r.uses++
+	p.Caps += 1000
+}
+
+func (r *recordRules) HandleExtension(ctx TickContext, p *PlayerExt, opcode uint8, payload []byte) {
+	r.extOp = opcode
+	r.extPayload = append(r.extPayload[:0], payload...)
+}
+
+func (r *recordRules) OnTick(ctx TickContext) { r.ticks++ }
+
+func TestRulesSeam(t *testing.T) {
+	m := terrain.Generate(1)
+	a := transport.NewInMemoryAdapter(1)
+	rules := &recordRules{}
+	e := New(Config{MaxPlayers: 8, Workers: 1, HotspotSeed: 7}, m, a, rules)
+	h := &harness{t: t, e: e, a: a, m: m, now: time.Unix(1_000_000, 0)}
+	a.Tick(h.now)
+	c := h.addClient()
+	h.join(c)
+
+	s := h.slot(c)
+	if rules.joins != 1 {
+		t.Fatalf("OnPlayerJoin calls = %d, want 1", rules.joins)
+	}
+	if e.unlocked[s]&4 == 0 {
+		t.Fatal("Rules' unlocked layer was not copied back")
+	}
+	if rules.ticks == 0 {
+		t.Fatal("OnTick was never called")
+	}
+
+	c.send(protocol.AppendShopBuy(nil, 1, 2))
+	h.step()
+	if rules.extOp != protocol.ExtShopBuy || !bytes.Equal(rules.extPayload, []byte{1, 2}) {
+		t.Fatalf("extension = %#x %v", rules.extOp, rules.extPayload)
+	}
+
+	c.send(protocol.AppendUse(nil, 1))
+	h.step()
+	if rules.uses != 1 {
+		t.Fatalf("OnUseReward calls = %d, want 1", rules.uses)
+	}
+	if e.caps[s] < 1000 {
+		t.Fatalf("caps = %d, want the rules bonus", e.caps[s])
+	}
+}
+
+// ---------------------------------------------------------------- benchmark
+
+// BenchmarkEngineTick measures a steady-state tick: movement, USE-free
+// simulation, the counting-sort grid and the parallel AOI fan-out over an
+// InMemoryAdapter. It must report 0 B/op and 0 allocs/op.
+func BenchmarkEngineTick(b *testing.B) {
+	const players = 1024
+	workers := 4
+	m := terrain.Generate(7)
+	a := transport.NewInMemoryAdapter(workers)
+	e := New(Config{MaxPlayers: players, Workers: workers, HotspotSeed: 42}, m, a, nil)
+	now := time.Unix(1_000_000, 0)
+
+	clients := make([]*testClient, players)
+	for i := range clients {
+		c := newTestClient(b, a, i%transport.MaxPorts, uint16(10000+i), uint64(i+1))
+		c.hello()
+		c.connect()
+		c.send(protocol.AppendHelloFrame(nil, "bot"))
+		clients[i] = c
+	}
+	e.StepTick(now)
+	now = now.Add(50 * time.Millisecond)
+
+	// Spread the crowd over a busy square, then drain the join traffic.
+	for i, s := range e.active {
+		e.x[s] = 4000 + float32(i%40)*40
+		e.y[s] = 4000 + float32(i/40)*40
+	}
+	var sent []transport.SentDatagram
+	sent = a.TakeSent(sent[:0])
+	for _, c := range clients {
+		c.ack = c.ackDatagram()
+		a.Inject(c.sock, c.addr, c.ack)
+	}
+	for i := 0; i < 40; i++ {
+		e.StepTick(now)
+		now = now.Add(50 * time.Millisecond)
+		sent = a.TakeSent(sent[:0])
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		e.StepTick(now)
+		now = now.Add(50 * time.Millisecond)
+		sent = a.TakeSent(sent[:0])
+		// Keep a slice of the sessions alive and their reliable queues drained.
+		for k := i % 20; k < players; k += 20 {
+			a.Inject(clients[k].sock, clients[k].addr, clients[k].ack)
+		}
+	}
+	_ = sent
+}

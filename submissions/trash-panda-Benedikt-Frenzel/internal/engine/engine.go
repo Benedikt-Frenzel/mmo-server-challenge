@@ -1,0 +1,575 @@
+// Package engine is the single-writer 20 Hz core simulation. It owns the SoA
+// player state, the counting-sort spatial grid and the parallel AOI fan-out,
+// and speaks the core contract (movement, USE, LAYER, HOTSPOT) over the
+// transport seam.
+package engine
+
+import (
+	"context"
+	"encoding/binary"
+	"math"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"trash-panda/internal/protocol"
+	"trash-panda/internal/terrain"
+	"trash-panda/internal/transport"
+)
+
+const (
+	// AOI visibility radii (docs/CORE.md -> What every player sees).
+	aoiRadius   = 150.0
+	aoiKeep     = 155.0
+	nearRadius  = 50.0
+	farEvery    = 4
+	aoiRadius2  = aoiRadius * aoiRadius
+	aoiKeep2    = aoiKeep * aoiKeep
+	nearRadius2 = nearRadius * nearRadius
+
+	// hotspotEvery is the 60 s hotspot schedule and hotspotRadius its circle.
+	hotspotEvery  = 1200
+	hotspotRadius = 200.0
+
+	// USE odds and rewards, locked to data/core.json (weights sum to 1000).
+	useTotalWeight = 1000
+	useCooldown    = 20
+
+	// Frames per STATE/LEAVE message: STATE is split across datagrams by the
+	// transport, LEAVE must stay inside one reliable message.
+	stateChunk = 1024
+	leaveChunk = 256
+
+	// fanChunk is how many active players one fan-out work item covers.
+	fanChunk = 64
+
+	// REJECT reasons (docs/PROTOCOL.md -> core frames).
+	rejectBadState    = 1
+	rejectTooSoon     = 15
+	rejectLayer       = 16
+	rejectLayerLocked = 17
+)
+
+var (
+	useWeights = [6]uint32{600, 250, 100, 40, 9, 1}
+	useRewards = [6]uint64{1, 5, 25, 100, 1000, 10000}
+)
+
+// Config tunes one Engine. The zero value is the production default.
+type Config struct {
+	// MaxPlayers is the number of preallocated player slots (default 65,536).
+	MaxPlayers int
+	// Workers is the fan-out worker-pool size (default runtime.NumCPU()).
+	Workers int
+	// HotspotSeed seeds the core hotspot path and the simulation RNG.
+	HotspotSeed uint64
+	// TickRate is the simulation rate in Hz (default 20, i.e. 50 ms ticks).
+	TickRate int
+}
+
+func (c Config) withDefaults() Config {
+	if c.MaxPlayers <= 0 {
+		c.MaxPlayers = 65536
+	}
+	if c.Workers <= 0 {
+		c.Workers = runtime.NumCPU()
+	}
+	if c.TickRate <= 0 {
+		c.TickRate = 20
+	}
+	return c
+}
+
+// TickContext is what the optional game rules know about the current tick.
+type TickContext struct {
+	Tick uint32
+	Now  time.Time
+}
+
+// PlayerExt is a view of one player handed to Rules for a single call. Fields
+// a call may change (UnlockedLayerMask, Hat, Emote, Caps) are copied back.
+type PlayerExt struct {
+	Slot              int
+	ID                uint32
+	X, Y              float32
+	Layer             uint8
+	Hat               uint8
+	Emote             uint8
+	UnlockedLayerMask uint8
+	Balance           uint64
+	Caps              uint64
+}
+
+// Rules is the optional game seam (SPEC.md §2 Module 5). The engine works
+// with a nil Rules; internal/game plugs in later without touching the engine.
+type Rules interface {
+	OnPlayerJoin(p *PlayerExt)
+	OnUseReward(p *PlayerExt, outcome uint16, reward uint64)
+	HandleExtension(ctx TickContext, p *PlayerExt, opcode uint8, payload []byte)
+	OnTick(ctx TickContext)
+}
+
+// Engine is the simulation. One goroutine calls StepTick; the fan-out pool
+// reads the tick's immutable snapshot in parallel.
+type Engine struct {
+	cfg   Config
+	m     *terrain.Map
+	tx    transport.Transport
+	rules Rules
+
+	tick      uint32
+	now       time.Time
+	rng       terrain.SplitMix64
+	hotX      float32
+	hotY      float32
+	hotPeriod uint32
+	nextID    uint32
+
+	// Struct of arrays, one entry per player slot.
+	session   []uint32
+	id        []uint32
+	joined    []bool
+	x, y      []float32
+	dx, dy    []float32
+	layer     []uint8
+	unlocked  []uint8
+	hat       []uint8
+	emote     []uint8
+	flags     []uint8
+	balance   []uint64
+	caps      []uint64
+	lastUse   []uint32
+	used      []bool
+	moveSeq   []uint32
+	names     []string
+	vis       [][]uint64 // sorted (id<<32 | slot), visible last tick
+	rel       [][]byte   // this tick's reliable frames
+	relArg    [][1][]byte
+	unrel     [][]byte
+	activePos []int32
+
+	slotOf   *slotTable
+	free     []int32
+	nextSlot int32
+	active   []int32
+
+	grid spatialGrid
+	recs []byte
+
+	inBuf []transport.InboundEvent
+
+	workers   []*fanWorker
+	fanStart  chan struct{}
+	fanWG     sync.WaitGroup
+	fanNext   atomic.Uint32
+	fanChunks int
+}
+
+// New builds an engine over a terrain map and a transport. rules may be nil.
+func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engine {
+	cfg = cfg.withDefaults()
+	n := cfg.MaxPlayers
+	e := &Engine{
+		cfg:   cfg,
+		m:     m,
+		tx:    tx,
+		rules: rules,
+		rng:   terrain.SplitMix64{State: cfg.HotspotSeed ^ 0xD1B54A32D192ED03},
+
+		session:   make([]uint32, n),
+		id:        make([]uint32, n),
+		joined:    make([]bool, n),
+		x:         make([]float32, n),
+		y:         make([]float32, n),
+		dx:        make([]float32, n),
+		dy:        make([]float32, n),
+		layer:     make([]uint8, n),
+		unlocked:  make([]uint8, n),
+		hat:       make([]uint8, n),
+		emote:     make([]uint8, n),
+		flags:     make([]uint8, n),
+		balance:   make([]uint64, n),
+		caps:      make([]uint64, n),
+		lastUse:   make([]uint32, n),
+		used:      make([]bool, n),
+		moveSeq:   make([]uint32, n),
+		names:     make([]string, n),
+		vis:       make([][]uint64, n),
+		rel:       make([][]byte, n),
+		relArg:    make([][1][]byte, n),
+		unrel:     make([][]byte, n),
+		activePos: make([]int32, n),
+		slotOf:    newSlotTable(n),
+		free:      make([]int32, 0, n),
+		active:    make([]int32, 0, n),
+		grid:      newGrid(n),
+		recs:      make([]byte, n*protocol.StateRecordSize),
+
+		fanStart: make(chan struct{}, cfg.Workers),
+	}
+	e.hotX, e.hotY = m.HotspotAt(cfg.HotspotSeed, 0)
+	e.workers = make([]*fanWorker, cfg.Workers)
+	for i := range e.workers {
+		e.workers[i] = &fanWorker{
+			id:     i,
+			cand:   make([]uint64, 0, 64),
+			merged: make([]uint64, 0, 64),
+			leaves: make([]uint32, 0, 64),
+			recs:   make([]byte, 0, 256),
+		}
+	}
+	if cfg.Workers > 1 {
+		for _, w := range e.workers {
+			go e.fanLoop(w)
+		}
+	}
+	return e
+}
+
+// Run drives StepTick at the configured tick rate until ctx is done.
+func (e *Engine) Run(ctx context.Context) error {
+	t := time.NewTicker(time.Second / time.Duration(e.cfg.TickRate))
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case now := <-t.C:
+			e.StepTick(now)
+		}
+	}
+}
+
+// Tick returns the current tick number.
+func (e *Engine) Tick() uint32 { return e.tick }
+
+// StepTick advances the simulation by exactly one tick.
+func (e *Engine) StepTick(now time.Time) {
+	e.now = now
+	for _, s := range e.active {
+		e.rel[s] = e.rel[s][:0]
+	}
+	evs := e.tx.DrainInbound(e.inBuf)
+	for i := range evs {
+		ev := &evs[i]
+		switch ev.Kind {
+		case transport.EventConnect:
+			e.onConnect(ev.Session)
+		case transport.EventMessage:
+			e.onMessage(ev.Session, ev.Opcode, ev.Payload)
+		case transport.EventDisconnect:
+			e.onDisconnect(ev.Session)
+		}
+	}
+	e.inBuf = evs[:0]
+
+	e.tx.Tick(now)
+	e.move()
+	if k := e.tick / hotspotEvery; k != e.hotPeriod {
+		e.jumpHotspot(k)
+	}
+	e.grid.build(e)
+	e.encodeRecords()
+	if e.rules != nil {
+		e.rules.OnTick(e.tickCtx())
+	}
+	e.fanout()
+	e.tick++
+}
+
+func (e *Engine) tickCtx() TickContext {
+	return TickContext{Tick: e.tick, Now: e.now}
+}
+
+// ---------------------------------------------------------------- players
+
+func (e *Engine) allocSlot() (int32, bool) {
+	if n := len(e.free); n > 0 {
+		s := e.free[n-1]
+		e.free = e.free[:n-1]
+		return s, true
+	}
+	if e.nextSlot >= int32(e.cfg.MaxPlayers) {
+		return 0, false
+	}
+	s := e.nextSlot
+	e.nextSlot++
+	return s, true
+}
+
+func (e *Engine) onConnect(session uint32) {
+	if _, ok := e.slotOf.get(session); ok {
+		return
+	}
+	slot, ok := e.allocSlot()
+	if !ok {
+		e.tx.DropSession(session)
+		return
+	}
+	e.session[slot] = session
+	e.joined[slot] = false
+	e.slotOf.put(session, slot)
+}
+
+func (e *Engine) onDisconnect(session uint32) {
+	slot, ok := e.slotOf.get(session)
+	if !ok {
+		return
+	}
+	e.slotOf.del(session)
+	if e.joined[slot] {
+		e.removeActive(slot)
+	}
+	e.session[slot] = 0
+	e.id[slot] = 0
+	e.joined[slot] = false
+	e.names[slot] = ""
+	e.vis[slot] = e.vis[slot][:0]
+	e.rel[slot] = e.rel[slot][:0]
+	e.free = append(e.free, slot)
+}
+
+func (e *Engine) removeActive(slot int32) {
+	i := e.activePos[slot]
+	last := int32(len(e.active) - 1)
+	moved := e.active[last]
+	e.active[i] = moved
+	e.activePos[moved] = i
+	e.active = e.active[:last]
+}
+
+func (e *Engine) join(slot int32, payload []byte) {
+	id := e.nextID
+	e.nextID++
+	x, y := e.m.RandomSpawn(&e.rng)
+	e.joined[slot] = true
+	e.id[slot] = id
+	e.x[slot], e.y[slot] = x, y
+	e.dx[slot], e.dy[slot] = 0, 0
+	e.layer[slot] = 0
+	e.unlocked[slot] = e.m.Free
+	e.hat[slot], e.emote[slot] = 0, 0
+	e.flags[slot] = protocol.PackFlags(0, 0, 0)
+	e.balance[slot], e.caps[slot] = 0, 0
+	e.lastUse[slot], e.used[slot] = 0, false
+	e.moveSeq[slot] = 0
+	e.names[slot] = cleanName(payload, id)
+	e.vis[slot] = e.vis[slot][:0]
+	e.rel[slot] = e.rel[slot][:0]
+	e.active = append(e.active, slot)
+	e.activePos[slot] = int32(len(e.active) - 1)
+	e.rel[slot] = protocol.AppendWelcome(e.rel[slot], id, e.tick, x, y, e.names[slot])
+	e.rel[slot] = protocol.AppendHotspot(e.rel[slot], e.tick, e.hotX, e.hotY, hotspotRadius)
+	if e.rules != nil {
+		p := e.playerExt(slot)
+		e.rules.OnPlayerJoin(&p)
+		e.applyExt(slot, &p)
+	}
+}
+
+func (e *Engine) playerExt(slot int32) PlayerExt {
+	return PlayerExt{
+		Slot:              int(slot),
+		ID:                e.id[slot],
+		X:                 e.x[slot],
+		Y:                 e.y[slot],
+		Layer:             e.layer[slot],
+		Hat:               e.hat[slot],
+		Emote:             e.emote[slot],
+		UnlockedLayerMask: e.unlocked[slot],
+		Balance:           e.balance[slot],
+		Caps:              e.caps[slot],
+	}
+}
+
+func (e *Engine) applyExt(slot int32, p *PlayerExt) {
+	e.unlocked[slot] = p.UnlockedLayerMask
+	e.hat[slot] = p.Hat & 7
+	e.emote[slot] = p.Emote & 7
+	e.caps[slot] = p.Caps
+	e.flags[slot] = protocol.PackFlags(e.layer[slot], e.hat[slot], e.emote[slot])
+}
+
+// ---------------------------------------------------------------- input
+
+func (e *Engine) onMessage(session uint32, op uint8, payload []byte) {
+	slot, ok := e.slotOf.get(session)
+	if !ok {
+		return
+	}
+	if !e.joined[slot] {
+		if op == protocol.OpHello {
+			e.join(slot, payload)
+		} else {
+			// Anything before HELLO is a protocol error: drop it and forget it
+			// here too, the transport reports no disconnect for a session it
+			// was asked to drop.
+			e.tx.DropSession(session)
+			e.onDisconnect(session)
+		}
+		return
+	}
+	switch op {
+	case protocol.OpHello:
+		e.reject(slot, protocol.OpHello, rejectBadState)
+	case protocol.OpMove:
+		seq := binary.LittleEndian.Uint32(payload[0:])
+		dx := math.Float32frombits(binary.LittleEndian.Uint32(payload[4:]))
+		dy := math.Float32frombits(binary.LittleEndian.Uint32(payload[8:]))
+		e.dx[slot], e.dy[slot] = unitDir(dx, dy)
+		e.moveSeq[slot] = seq
+	case protocol.OpUse:
+		e.onUse(slot, binary.LittleEndian.Uint32(payload))
+	case protocol.OpLayer:
+		e.onLayer(slot, payload[4])
+	default:
+		if e.rules != nil && op >= protocol.ExtFirst {
+			p := e.playerExt(slot)
+			e.rules.HandleExtension(e.tickCtx(), &p, op, payload)
+			e.applyExt(slot, &p)
+		}
+	}
+}
+
+func (e *Engine) onUse(slot int32, seq uint32) {
+	if e.used[slot] && e.tick-e.lastUse[slot] < useCooldown {
+		e.reject(slot, protocol.OpUse, rejectTooSoon)
+		return
+	}
+	e.used[slot] = true
+	e.lastUse[slot] = e.tick
+	outcome, reward := rollUse(e.rng.Below(useTotalWeight))
+	e.balance[slot] += reward
+	e.caps[slot] += reward
+	e.rel[slot] = protocol.AppendUseResult(e.rel[slot], seq, outcome, e.balance[slot])
+	if e.rules != nil {
+		p := e.playerExt(slot)
+		e.rules.OnUseReward(&p, outcome, reward)
+		e.applyExt(slot, &p)
+	}
+}
+
+func (e *Engine) onLayer(slot int32, layer uint8) {
+	if !e.m.Allows(e.x[slot], e.y[slot], layer) {
+		e.reject(slot, protocol.OpLayer, rejectLayer)
+		return
+	}
+	if !e.m.IsFree(layer) && e.unlocked[slot]&(1<<layer) == 0 {
+		e.reject(slot, protocol.OpLayer, rejectLayerLocked)
+		return
+	}
+	if layer == e.layer[slot] {
+		return
+	}
+	e.layer[slot] = layer
+	e.flags[slot] = protocol.PackFlags(layer, e.hat[slot], e.emote[slot])
+}
+
+func (e *Engine) reject(slot int32, op, reason uint8) {
+	e.rel[slot] = protocol.AppendReject(e.rel[slot], op, reason)
+}
+
+// ---------------------------------------------------------------- simulation
+
+func (e *Engine) move() {
+	for _, s := range e.active {
+		if e.dx[s] == 0 && e.dy[s] == 0 {
+			continue
+		}
+		e.x[s], e.y[s] = e.m.Step(e.x[s], e.y[s], e.dx[s], e.dy[s], e.layer[s])
+	}
+}
+
+func (e *Engine) jumpHotspot(period uint32) {
+	e.hotPeriod = period
+	e.hotX, e.hotY = e.m.HotspotAt(e.cfg.HotspotSeed, period)
+	for _, s := range e.active {
+		e.rel[s] = protocol.AppendHotspot(e.rel[s], e.tick, e.hotX, e.hotY, hotspotRadius)
+	}
+}
+
+// encodeRecords writes every active player's 13-byte STATE record once.
+func (e *Engine) encodeRecords() {
+	for _, s := range e.active {
+		off := int(s) * protocol.StateRecordSize
+		protocol.AppendStateRecord(e.recs[off:off], e.id[s], e.x[s], e.y[s], e.flags[s])
+	}
+}
+
+// rollUse maps a uniform draw in [0, 1000) to an outcome and its reward.
+func rollUse(w uint32) (uint16, uint64) {
+	var acc uint32
+	for i, weight := range useWeights {
+		acc += weight
+		if w < acc {
+			return uint16(i), useRewards[i]
+		}
+	}
+	last := len(useWeights) - 1
+	return uint16(last), useRewards[last]
+}
+
+// unitDir normalizes a MOVE direction exactly like core::unit_dir.
+func unitDir(dx, dy float32) (float32, float32) {
+	l := float32(math.Sqrt(float64(dx*dx + dy*dy)))
+	if l > 1e-6 && !math.IsInf(float64(l), 0) && !math.IsNaN(float64(l)) {
+		return dx / l, dy / l
+	}
+	return 0, 0
+}
+
+// cleanName keeps the HELLO name bytes the core allows and falls back to a
+// generated name when nothing usable is left or it is longer than 16 bytes.
+func cleanName(payload []byte, id uint32) string {
+	var buf [16]byte
+	n := 0
+	if len(payload) > 0 {
+		raw := payload[1:]
+		if l := int(payload[0]); l < len(raw) {
+			raw = raw[:l]
+		}
+		for _, c := range raw {
+			if !isNameByte(c) {
+				continue
+			}
+			if n < len(buf) {
+				buf[n] = c
+			}
+			n++
+		}
+	}
+	if n > len(buf) {
+		return "raccoon" + itoa(id)
+	}
+	for n > 0 && buf[n-1] == ' ' {
+		n--
+	}
+	start := 0
+	for start < n && buf[start] == ' ' {
+		start++
+	}
+	if start == n {
+		return "raccoon" + itoa(id)
+	}
+	return string(buf[start:n])
+}
+
+func isNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == ' ' || c == '_' || c == '-' || c == '.'
+}
+
+func itoa(v uint32) string {
+	if v == 0 {
+		return "0"
+	}
+	var b [10]byte
+	i := len(b)
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(b[i:])
+}
