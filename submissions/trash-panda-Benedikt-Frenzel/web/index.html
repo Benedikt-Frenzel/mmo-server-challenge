@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0c1f17">
+<title>Trash Panda Tycoon</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="mark" viewBox="0 0 32 32">
+    <circle cx="16" cy="16" r="14" fill="#a7e85f"/>
+    <path d="M4.5 16c3-4.6 7.4-4.4 9.6-.8L16 18l1.9-2.8c2.2-3.6 6.6-3.8 9.6.8-2.2 2.4-5.4 3.6-8.6 3.6L16 21l-2.9-1.4c-3.2 0-6.4-1.2-8.6-3.6Z" fill="#1c261f"/>
+    <circle cx="11.4" cy="16.6" r="1.5" fill="#fff7e6"/>
+    <circle cx="20.6" cy="16.6" r="1.5" fill="#fff7e6"/>
+    <path d="M12.4 24h7.2l-1.9 3h-3.4l-1.9-3Z" fill="#fff7e6"/>
+  </symbol>
+  <symbol id="cap" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="8" fill="#ffc94a" stroke="#5a3d10" stroke-width="2"/>
+    <circle cx="12" cy="12" r="4" fill="none" stroke="#5a3d10" stroke-width="1.6"/>
+    <path d="M12 4v2M12 18v2M4 12h2M18 12h2" stroke="#5a3d10" stroke-width="1.4"/>
+  </symbol>
+  <symbol id="trash" viewBox="0 0 24 24">
+    <path d="M6.5 8.5h11L16.4 21H7.6L6.5 8.5Z" fill="none" stroke="currentColor" stroke-width="2"/>
+    <path d="M5 8.5h14M9.5 5.5h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+  </symbol>
+</svg>
+
+<canvas id="game" aria-label="Trash Panda Tycoon city"></canvas>
+
+<div id="hud">
+  <header id="topbar">
+    <div class="brand">
+      <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>
+      <span class="word">Trash Panda<em>Tycoon</em></span>
+    </div>
+    <div id="status" class="status connecting" role="status"><i></i><span id="status-text">Connecting</span></div>
+    <div class="grow"></div>
+    <div class="chip caps" title="Spendable bottle caps">
+      <svg class="ico" aria-hidden="true"><use href="#cap"/></svg><label>Caps</label><b id="caps">0</b>
+    </div>
+    <div class="chip" title="Immutable core scavenge balance">
+      <svg class="ico" aria-hidden="true"><use href="#trash"/></svg><label>Core</label><b id="balance">0</b>
+    </div>
+    <div class="chip online" title="Raccoons online">
+      <label>Online</label><b id="online">–</b>
+    </div>
+    <button id="mute" class="round" title="Sound on / off" aria-label="Sound on or off">♪</button>
+    <button id="help-btn" class="round" title="Controls" aria-label="Controls">?</button>
+  </header>
+
+  <nav id="layerbar" aria-label="Terrain layers">
+    <span class="lb-label">Layer</span>
+    <button data-layer="0" class="on"><kbd>1</kbd>Street</button>
+    <button data-layer="1"><kbd>2</kbd>Hedge</button>
+    <button data-layer="2"><kbd>3</kbd>Sewer</button>
+    <button data-layer="3"><kbd>4</kbd>Rooftop</button>
+  </nav>
+
+  <section id="minimap-panel" aria-label="Minimap">
+    <header><b>City heat</b><span id="mm-hot">Pizza Truck: ?</span></header>
+    <canvas id="minimap" width="192" height="192"></canvas>
+    <footer>
+      <span><i class="dot you"></i>You</span>
+      <span><i class="dot hot"></i>Pizza</span>
+      <span><i class="dot king"></i>Trash King</span>
+    </footer>
+  </section>
+
+  <div id="hint" class="hidden"></div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <div id="social">
+    <div id="feed" aria-live="polite"></div>
+    <form id="chat-form" autocomplete="off">
+      <input id="chat-input" maxlength="120" placeholder="Enter to chat with nearby raccoons" aria-label="Chat message">
+      <button type="submit" aria-label="Send">Send</button>
+    </form>
+  </div>
+
+  <div id="keys">
+    <span><kbd>WASD</kbd>move</span>
+    <span><kbd>Space</kbd>scavenge</span>
+    <span><kbd>E</kbd>interact</span>
+    <span><kbd>1–4</kbd>layer</span>
+    <span><kbd>Q</kbd>splat</span>
+    <span><kbd>R</kbd>screech</span>
+    <span><kbd>Enter</kbd>chat</span>
+  </div>
+
+  <div id="touch" aria-hidden="false">
+    <div id="stick" aria-label="Move"><span></span></div>
+    <div id="touch-buttons">
+      <button type="button" data-act="scavenge">Scavenge</button>
+      <button type="button" data-act="interact">Interact</button>
+      <button type="button" data-act="splat">Splat</button>
+      <button type="button" data-act="screech">Screech</button>
+    </div>
+  </div>
+</div>
+
+<div id="join">
+  <form id="join-form" class="card" autocomplete="off">
+    <canvas id="join-raccoon" width="240" height="150" aria-hidden="true"></canvas>
+    <h1>Trash Panda Tycoon</h1>
+    <p class="tag">Scavenge a shared city, pry Gold Dumpsters, dodge the watchdog and chase the Pizza Truck.</p>
+    <label class="field">Your raccoon name
+      <input id="join-name" maxlength="16" placeholder="e.g. Bin Bandit" required>
+    </label>
+    <button class="btn big" type="submit">Start scavenging</button>
+    <p class="join-keys"><kbd>WASD</kbd> roam · <kbd>Space</kbd> scavenge · <kbd>E</kbd> interact · <kbd>Q</kbd> splat · <kbd>R</kbd> screech</p>
+    <p id="join-note" class="note"></p>
+  </form>
+</div>
+
+<div id="modal" class="hidden"><div id="modal-card" role="dialog" aria-modal="true"></div></div>
+
+<div id="dumpster" class="hidden">
+  <div class="dump-card">
+    <header><b>Gold Dumpster</b><span id="dump-sub">Pry carefully…</span></header>
+    <canvas id="dump-wheel" width="360" height="360"></canvas>
+    <p class="dump-help">Press <kbd>Space</kbd> or tap the wheel in the <b>green zone</b>.<br>3 stages. Don’t wake the watchdog.</p>
+    <div id="dump-stages"><i></i><i></i><i></i></div>
+    <button id="dump-abort" class="btn ghost" type="button">Back away slowly</button>
+  </div>
+</div>
+
+<div id="help" class="hidden">
+  <div class="help-card">
+    <h2>How to raccoon</h2>
+    <div class="help-grid">
+      <div><kbd>WASD</kbd> / arrows<span>move</span></div>
+      <div><kbd>Space</kbd><span>scavenge (USE) · timing press in the dumpster</span></div>
+      <div><kbd>E</kbd><span>interact: shop, dumpster, manhole, ramp</span></div>
+      <div><kbd>1–4</kbd><span>switch layer when the ground allows it</span></div>
+      <div><kbd>Q</kbd><span>throw a splat toward the mouse</span></div>
+      <div><kbd>R</kbd><span>screech</span></div>
+      <div><kbd>Enter</kbd><span>chat</span></div>
+      <div><kbd>M</kbd><span>mute</span></div>
+    </div>
+    <p class="help-tip">Gold Dumpsters: 3 timing rings. Manholes (dark circles) lead to the Sewer; yellow ramps climb to Rooftops. The Trash King sells passes and hats.</p>
+    <button id="help-close" class="btn" type="button">Got it</button>
+  </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
