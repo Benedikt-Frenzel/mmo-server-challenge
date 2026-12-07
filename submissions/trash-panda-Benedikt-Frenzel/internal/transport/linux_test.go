@@ -170,6 +170,56 @@ func TestLinuxStartOnceAndPorts(t *testing.T) {
 	}
 }
 
+// TestLinuxOversizedDatagramIgnored sends a datagram larger than DGramMax: the
+// truncated prefix must never be parsed, and the socket must stay usable.
+func TestLinuxOversizedDatagramIgnored(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+
+	nonce := uint64(0xFEEDFACE)
+	oversized := protocol.AppendHello(nil, nonce)
+	oversized = append(oversized, make([]byte, protocol.DGramMax+1-len(oversized))...)
+	if _, err := conn.Write(oversized); err != nil {
+		t.Fatalf("write oversized HELLO: %v", err)
+	}
+	if evs := a.DrainInbound(nil); len(evs) != 0 {
+		t.Fatalf("oversized datagram produced %d events", len(evs))
+	}
+	// A truncated prefix would still parse as a valid HELLO and be answered.
+	time.Sleep(50 * time.Millisecond)
+	if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	if n, err := conn.Read(buf); err == nil {
+		t.Fatalf("oversized HELLO got a %d-byte reply", n)
+	}
+
+	// The receive loop is still alive for a normal datagram.
+	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.Write(protocol.AppendHello(nil, nonce)); err != nil {
+		t.Fatal(err)
+	}
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read CHALLENGE: %v", err)
+	}
+	if got, _, err := protocol.DecodeChallenge(buf[:n]); err != nil || got != nonce {
+		t.Fatalf("CHALLENGE nonce %#x, %v; want %#x", got, err, nonce)
+	}
+}
+
 // TestCloseStopsBusySocket keeps one socket saturated while Close runs: the
 // receive loop must notice the shutdown flag between batches and exit, not
 // spin until the sender stops.

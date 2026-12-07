@@ -103,6 +103,7 @@ type session struct {
 	recvNext uint32
 	ooo      map[uint32][]byte
 	nextSeq  uint32
+	sentNext uint32 // next reliable seq advertised to the client; never drops
 	out      []relOut
 	outHead  int
 	outBytes int
@@ -318,7 +319,7 @@ func (c *core) onConnect(sock int, from Addr, d []byte) {
 		return // over the shared session budget
 	}
 	id := c.nextID.Add(1)<<4 | uint32(sock)
-	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, recvNext: 1}
+	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, sentNext: 1, recvNext: 1}
 	s.lastRx.Store(c.now().UnixNano())
 	sh.sessions[id] = s
 	sh.peers[from] = id
@@ -366,7 +367,7 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 		return
 	}
 	s.lastRx.Store(c.now().UnixNano())
-	if c.inboundFull(sh, len(d)) {
+	if (len(data.Rel) > 0 || len(data.Unrel) > 0) && c.inboundFull(sh, len(d)) {
 		return // shard full: drop whole, so nothing is acked or delivered
 	}
 
@@ -582,11 +583,14 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	var nrel uint16
 	nrelAt := 0
 
-	// The snapshot is required: reserve room for it before reliable messages
-	// may take segments, so TICK_END can never be squeezed out.
-	relLimit := maxSegs - unrelSegments(unrel)
-	if relLimit < 0 {
-		relLimit = 0
+	// The snapshot is required: when reliable messages are queued, reserve
+	// room for it first so TICK_END can never be squeezed out.
+	relLimit := maxSegs
+	if s.outHead < len(s.out) {
+		relLimit -= unrelSegments(unrel)
+		if relLimit < 0 {
+			relLimit = 0
+		}
 	}
 
 	// room is the free space in the datagram being built, not in the whole
@@ -608,8 +612,6 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 		return true
 	}
 
-	lastSent := uint32(0)
-	sentAny := false
 	for i := s.outHead; i < len(s.out); i++ {
 		if len(starts) >= relLimit {
 			break
@@ -635,8 +637,9 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 		d = protocol.AppendRel(d, m.seq, body)
 		nrel++
 		m.sentTick = tick
-		lastSent = m.seq
-		sentAny = true
+		if m.seq+1 > s.sentNext {
+			s.sentNext = m.seq + 1
+		}
 	}
 
 unrel:
@@ -688,20 +691,11 @@ unrel:
 		}
 	}
 
-	// Advertise the next sequence after the last message actually sent; the
-	// rest are still queued and go out next tick.
-	relNext := s.nextSeq
-	if s.outHead < len(s.out) {
-		relNext = s.out[s.outHead].seq
-	}
-	if sentAny {
-		relNext = lastSent + 1
-	}
 	if len(starts) > 0 {
 		protocol.SetNRel(d, nrelAt, nrel)
 		nseg := uint8(len(starts))
 		for _, st := range starts {
-			binary.LittleEndian.PutUint32(d[st+13:], relNext)
+			binary.LittleEndian.PutUint32(d[st+13:], s.sentNext)
 			d[st+protocol.NsegAt] = nseg
 		}
 	}

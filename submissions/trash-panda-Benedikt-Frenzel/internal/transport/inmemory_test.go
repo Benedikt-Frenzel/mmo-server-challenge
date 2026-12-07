@@ -165,6 +165,44 @@ func TestReliableOutOfOrder(t *testing.T) {
 	}
 }
 
+func TestRelNextNeverDrops(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	frame := func(id uint32) []byte { return protocol.AppendWelcome(nil, id, 0, 0, 0, "bob") }
+	send := func(tick uint32, rel ...[]byte) protocol.Data {
+		t.Helper()
+		tickEnd := protocol.AppendTickEnd(nil, tick, 0, 0, 0, 0, 0)
+		a.SendTickBatch(0, c.session, tick, rel, tickEnd)
+		sent := takeOwned(a)
+		if len(sent) == 0 {
+			t.Fatalf("tick %d sent nothing", tick)
+		}
+		return decodeData(t, sent[0])
+	}
+
+	if got := send(1, frame(1)).RelNext; got != 2 {
+		t.Fatalf("tick 1 rel_next = %d, want 2", got)
+	}
+	// A quiet tick with the message unacked must not move rel_next back.
+	if got := send(2).RelNext; got != 2 {
+		t.Fatalf("quiet tick rel_next = %d, want 2", got)
+	}
+	send(2, frame(2))
+	send(3, frame(3))
+	// Only seq 1 is due again: the partial resend must keep advertising 4.
+	data := send(6)
+	if data.RelNext != 4 {
+		t.Fatalf("partial resend rel_next = %d, want 4", data.RelNext)
+	}
+	if len(data.Rel) != 1 || data.Rel[0].Seq != 1 {
+		t.Fatalf("partial resend rel = %+v, want just seq 1", data.Rel)
+	}
+}
+
 func TestBacklogDrop(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)

@@ -105,13 +105,6 @@ func (c *testClient) keepalive(sent [][]byte) {
 	c.inject(d)
 }
 
-// ackDatagram builds a reusable DATA that acknowledges everything sent so far.
-func (c *testClient) ackDatagram() []byte {
-	d, at := protocol.AppendDataHeader(nil, c.session, ^uint32(0), 0, c.nextSeq, 0, 1)
-	protocol.SetNRel(d, at, 0)
-	return d
-}
-
 type gotFrame struct {
 	session uint32
 	op      uint8
