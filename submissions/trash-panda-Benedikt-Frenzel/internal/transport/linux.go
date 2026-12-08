@@ -27,17 +27,16 @@ const (
 // cmsgSpace is the room one UDP_SEGMENT control message occupies.
 var cmsgSpace = unix.CmsgSpace(2)
 
-// txBatch is one worker's preallocated sendmmsg queue for one socket.
+// txBatch is one worker's preallocated sendmmsg queue for one socket. Its
+// iovecs point into the worker's pack scratch, which stays live until
+// FlushWorker.
 type txBatch struct {
-	data  []byte
 	iovs  []unix.Iovec
 	msgs  []unix.Mmsghdr
 	addrs []unix.RawSockaddrInet4
 	cmsg  []byte  // one UDP_SEGMENT control message per slot
-	offs  []int32 // payload start of each queued message in data
 	segs  []uint8 // datagrams each queued message carries
 	n     int     // messages queued
-	used  int     // bytes used in data
 	gso   bool    // the batch queued a UDP_SEGMENT message
 	open  bool    // the last message is a GSO train still taking segments
 	seg   uint8   // seg index of the last segment in the open train
@@ -86,14 +85,13 @@ func NewLinuxUDPAdapter(workers int) *LinuxUDPAdapter {
 		a.fds[i] = -1
 	}
 	a.core = newCore(workers, MaxPorts, time.Now, a.send, a.emit)
+	a.core.flush = a.FlushWorker
 	for w := range a.workers {
 		for s := range a.workers[w].batches {
 			b := &a.workers[w].batches[s]
-			b.data = make([]byte, 0, sendBatchCap*protocol.DGramMax)
 			b.iovs = make([]unix.Iovec, sendBatchCap)
 			b.msgs = make([]unix.Mmsghdr, sendBatchCap)
 			b.addrs = make([]unix.RawSockaddrInet4, sendBatchCap)
-			b.offs = make([]int32, sendBatchCap)
 			b.segs = make([]uint8, sendBatchCap)
 			b.cmsg = make([]byte, sendBatchCap*cmsgSpace)
 			for i := 0; i < sendBatchCap; i++ {
@@ -205,11 +203,12 @@ func (a *LinuxUDPAdapter) send(sock int, to Addr, d []byte) {
 	_ = unix.Sendto(a.fds[sock], d, unix.MSG_DONTWAIT, sa)
 }
 
-// emit copies a tick datagram into the worker's sendmmsg batch. Consecutive
-// segments of one multi-datagram tick share one message tagged UDP_SEGMENT, so
-// the kernel splits them into datagrams itself.
+// emit queues a tick datagram that already lives in the worker's pack scratch.
+// Consecutive segments of one multi-datagram tick are adjacent in that scratch,
+// so they share one message tagged UDP_SEGMENT and the kernel splits them into
+// datagrams itself. No bytes are copied here.
 func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
-	if w < 0 || w >= len(a.workers) || sock < 0 || sock >= MaxPorts {
+	if w < 0 || w >= len(a.workers) || sock < 0 || sock >= MaxPorts || len(d) == 0 {
 		return
 	}
 	b := &a.workers[w].batches[sock]
@@ -218,11 +217,7 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		seg, nseg = d[protocol.NsegAt-1], d[protocol.NsegAt]
 	}
 	gso := a.gso.Load() && nseg > 1
-	if gso && b.open && seg == b.seg+1 && len(d) <= cap(b.data)-b.used {
-		off := b.used
-		b.data = b.data[:off+len(d)]
-		copy(b.data[off:], d)
-		b.used += len(d)
+	if gso && b.open && seg == b.seg+1 {
 		i := b.n - 1
 		if b.segs[i] == 1 {
 			// The second segment makes this message a train for the kernel to
@@ -232,24 +227,17 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 			b.msgs[i].Hdr.Controllen = uint64(cmsgSpace)
 		}
 		b.segs[i]++
-		b.iovs[i].Len = uint64(b.used - int(b.offs[i]))
+		// pack wrote this segment right after the previous one in the scratch,
+		// so extending the iovec covers it without a copy.
+		b.iovs[i].Len += uint64(len(d))
 		b.seg = seg
 		b.open = b.segs[i] < maxGSOSegs && seg+1 < nseg
 		return
 	}
 	// A new message starts here. Splitting a train across a flush is fine:
 	// every datagram stands on its own.
-	if len(d) > cap(b.data)-b.used {
-		a.flushBatch(w, sock)
-		gso = a.gso.Load() && nseg > 1
-	}
-	off := b.used
-	b.data = b.data[:off+len(d)]
-	copy(b.data[off:], d)
-	b.used += len(d)
-
 	i := b.n
-	b.iovs[i] = unix.Iovec{Base: &b.data[off], Len: uint64(len(d))}
+	b.iovs[i] = unix.Iovec{Base: &d[0], Len: uint64(len(d))}
 	raw := &b.addrs[i]
 	raw.Family = unix.AF_INET
 	raw.Addr = to.IP
@@ -263,7 +251,6 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		Iovlen:  1,
 	}
 	b.msgs[i].Len = 0
-	b.offs[i] = int32(off)
 	b.segs[i] = 1
 	b.n++
 	if gso {
@@ -284,6 +271,8 @@ func (a *LinuxUDPAdapter) FlushWorker(w int) {
 	for s := 0; s < MaxPorts; s++ {
 		a.flushBatch(w, s)
 	}
+	// Every iovec of this worker has been sent: the scratch is reusable.
+	a.resetScratch(w)
 }
 
 // segments counts the datagrams carried by messages [from,to).
@@ -295,8 +284,7 @@ func (b *txBatch) segments(from, to int) (n int) {
 }
 
 func (b *txBatch) reset() {
-	b.n, b.used, b.gso, b.open = 0, 0, false, false
-	b.data = b.data[:0]
+	b.n, b.gso, b.open = 0, false, false
 }
 
 func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
@@ -376,15 +364,15 @@ func (a *LinuxUDPAdapter) sendMsgs(fd int, b *txBatch, msgs []unix.Mmsghdr) (int
 	return done, nil
 }
 
-// sendPlain resends messages [from,n) one datagram at a time. It is only
-// reached when the kernel rejects UDP_SEGMENT, and returns how many datagrams
-// the kernel took.
+// sendPlain resends messages [from,n) one datagram at a time, reading the same
+// scratch the batch iovecs point into. It is only reached when the kernel
+// rejects UDP_SEGMENT, and returns how many datagrams the kernel took.
 func (a *LinuxUDPAdapter) sendPlain(fd int, b *txBatch, from int) int {
 	iovs := make([]unix.Iovec, 0, b.segments(from, b.n))
 	names := make([]*byte, 0, cap(iovs))
 	namelens := make([]uint32, 0, cap(iovs))
 	for i := from; i < b.n; i++ {
-		base := (*byte)(unsafe.Pointer(&b.data[b.offs[i]]))
+		base := b.iovs[i].Base
 		l := int(b.iovs[i].Len)
 		for q := 0; q < l; q += protocol.DGramMax {
 			end := min(q+protocol.DGramMax, l)

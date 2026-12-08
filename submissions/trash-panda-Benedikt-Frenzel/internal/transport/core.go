@@ -25,6 +25,14 @@ const (
 	// seg and nseg are u8: 255 datagrams is the most a snapshot can name.
 	maxSegs = 255
 
+	// tickScratchCap is one worker's packed-tick scratch: a whole 13k-datagram
+	// tick fits without allocating or resetting it mid-tick.
+	tickScratchCap = 8 << 20
+
+	// maxPackBytes bounds one session's packed tick, so SendTickBatch can
+	// reserve that much scratch and pack never reallocates it.
+	maxPackBytes = maxSegs * protocol.DGramMax
+
 	// Admission and per-shard inbound bounds: a flood can never grow the
 	// session table or the receive arena without limit.
 	maxSessionsDefault = 65536
@@ -145,6 +153,9 @@ type core struct {
 	now      func() time.Time
 	send     func(sock int, to Addr, d []byte)
 	emit     func(worker, sock int, to Addr, d []byte)
+	// flush sends a worker's queued batches and then resets its pack scratch;
+	// the adapter overrides the reset-only default once its sockets exist.
+	flush func(worker int)
 
 	maxSessions int
 	inEventsMax int
@@ -185,9 +196,10 @@ func newCore(workers, sockets int, now func() time.Time, send func(int, Addr, []
 	c.scratch = make([][]byte, workers)
 	c.segStart = make([][]int32, workers)
 	for i := range c.scratch {
-		c.scratch[i] = make([]byte, 0, 8*protocol.DGramMax)
-		c.segStart[i] = make([]int32, 0, 16)
+		c.scratch[i] = make([]byte, 0, tickScratchCap)
+		c.segStart[i] = make([]int32, 0, maxSegs)
 	}
+	c.flush = c.resetScratch
 	c.relScratch = make([][]protocol.Rel, sockets)
 	for i := range c.relScratch {
 		// The most reliable messages one admitted datagram can carry; sizing
@@ -606,11 +618,25 @@ func (s *session) queue(body []byte) {
 	s.outBytes += len(body)
 }
 
+// resetScratch drops the packed datagrams once every batch that points into
+// them has been sent.
+func (c *core) resetScratch(w int) {
+	if w >= 0 && w < len(c.scratch) {
+		c.scratch[w] = c.scratch[w][:0]
+	}
+}
+
 // SendTickBatch queues a session's reliable frames, then packs this tick's
 // snapshot into datagrams and emits them through the worker's send batch.
 func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte) {
 	if workerID < 0 || workerID >= len(c.scratch) {
 		return
+	}
+	// The scratch is kept until FlushWorker so the send iovecs can point into
+	// it. If this tick would no longer fit one session, flush the worker's
+	// batches now (which also resets the scratch) and keep packing.
+	if cap(c.scratch[workerID])-len(c.scratch[workerID]) < maxPackBytes {
+		c.flush(workerID)
 	}
 	sh := &c.shards[sessionSock(sessionID)]
 	sh.mu.RLock()
@@ -654,7 +680,9 @@ var zeroPad [protocol.DGramMax]byte
 // last, exactly as docs/PROTOCOL.md describes. It runs under s.mu; the caller
 // emits the segments after unlocking.
 func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int32) {
-	d := c.scratch[w][:0]
+	// Keep the scratch across the tick: emit points its iovecs into it, so it
+	// is only reset once the worker flushes (or SendTickBatch reserves room).
+	d := c.scratch[w]
 	starts := c.segStart[w][:0]
 	ack := s.recvNext
 	var nrel uint16

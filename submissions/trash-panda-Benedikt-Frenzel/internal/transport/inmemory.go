@@ -57,8 +57,8 @@ func (a *InMemoryAdapter) Tick(now time.Time) {
 	a.core.tick(now)
 }
 
-// FlushWorker is a no-op: emit already queued every datagram.
-func (a *InMemoryAdapter) FlushWorker(workerID int) {}
+// FlushWorker drops the pack scratch: emit already copied every datagram.
+func (a *InMemoryAdapter) FlushWorker(workerID int) { a.resetScratch(workerID) }
 
 // Inject feeds one client datagram in, as if it arrived on socket sock.
 func (a *InMemoryAdapter) Inject(sock int, from Addr, d []byte) {

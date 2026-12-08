@@ -434,14 +434,20 @@ func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
 	}
 
 	// One three-segment tick per (worker, sock), queued before any flush. The
-	// segments are DGramMax, like padSegs builds them, so the plain fallback
-	// resends them one by one.
+	// segments are DGramMax and adjacent in one buffer, like the pack scratch,
+	// so the plain fallback resends them one by one.
+	var ticks [2][]byte
 	for i := range pairs {
+		buf := make([]byte, 3*protocol.DGramMax)
 		for seg := uint8(0); seg < 3; seg++ {
-			d, _ := protocol.AppendDataHeader(nil, uint32(i+1), 0, 1, 1, seg, 3)
-			d = append(d, make([]byte, protocol.DGramMax-len(d))...)
-			a.emit(i, i, addrA, d)
+			base := buf[int(seg)*protocol.DGramMax : (int(seg)+1)*protocol.DGramMax]
+			for k := protocol.DataHdr; k < len(base); k++ {
+				base[k] = seg + 1 // payload identifies its segment in the fallback
+			}
+			protocol.AppendDataHeader(base[:0], uint32(i+1), 0, 1, 1, seg, 3)
+			a.emit(i, i, addrA, base)
 		}
+		ticks[i] = buf
 		b := &a.workers[i].batches[i]
 		if b.n != 1 || !b.gso {
 			t.Fatalf("socket %d queued %d messages, gso=%t, want one train", i, b.n, b.gso)
@@ -467,6 +473,9 @@ func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
 				buf[protocol.NsegAt-1] != byte(seg) || buf[protocol.NsegAt] != 3 {
 				t.Fatalf("socket %d segment %d: %d bytes, seg %d nseg %d", i, seg, n,
 					buf[protocol.NsegAt-1], buf[protocol.NsegAt])
+			}
+			if !bytes.Equal(buf[:n], ticks[i][seg*protocol.DGramMax:(seg+1)*protocol.DGramMax]) {
+				t.Fatalf("socket %d segment %d: fallback bytes differ from the queued scratch", i, seg)
 			}
 		}
 		if n, err := unix.Read(pairs[i][1], buf); err != unix.EAGAIN {
