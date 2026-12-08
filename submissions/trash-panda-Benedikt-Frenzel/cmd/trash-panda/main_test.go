@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +71,27 @@ func TestParseConfigRejectsZeroPortAndWorkers(t *testing.T) {
 	}
 	if _, err := parseConfig([]string{"--max-players", "0"}); err == nil || !strings.Contains(err.Error(), "max-players must be >= 1") {
 		t.Errorf("--max-players 0: err = %v, want a max-players error", err)
+	}
+}
+
+// TestParseConfigWorkersDefaultAndOverride pins the half-the-logical-CPUs
+// default and checks that an explicit --workers flag still wins.
+func TestParseConfigWorkersDefaultAndOverride(t *testing.T) {
+	t.Setenv("PORT", "")
+	t.Setenv("HOTSPOT_SEED", "")
+	cfg, err := parseConfig(nil)
+	if err != nil {
+		t.Fatalf("parseConfig: %v", err)
+	}
+	if want := min(max(1, runtime.NumCPU()/2), transport.MaxPorts); cfg.workers != want {
+		t.Errorf("default workers = %d, want %d", cfg.workers, want)
+	}
+	cfg, err = parseConfig([]string{"--workers", "8"})
+	if err != nil {
+		t.Fatalf("parseConfig --workers 8: %v", err)
+	}
+	if cfg.workers != 8 {
+		t.Errorf("--workers 8 = %d, want 8", cfg.workers)
 	}
 }
 

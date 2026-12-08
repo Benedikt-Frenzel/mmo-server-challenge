@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"math"
+	"runtime"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -403,6 +405,14 @@ func findCell(m *terrain.Map, pred func(mask uint8) bool) (int, int, bool) {
 }
 
 // ---------------------------------------------------------------- tests
+
+func TestConfigWorkerDefault(t *testing.T) {
+	got := Config{}.withDefaults().Workers
+	want := min(max(1, runtime.NumCPU()/2), transport.MaxPorts)
+	if got != want {
+		t.Errorf("default Workers = %d, want %d", got, want)
+	}
+}
 
 func TestJoinFlow(t *testing.T) {
 	h := newHarness(t)
@@ -1634,9 +1644,15 @@ func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint3
 }
 
 // TestFanoutSocketOwnership checks that each active player gets a single
-// snapshot per tick from the worker assigned to its socket.
+// snapshot per tick from the worker assigned to its socket, including worker
+// counts that leave several sockets per worker.
 func TestFanoutSocketOwnership(t *testing.T) {
-	const workers = 3
+	for _, workers := range []int{3, 4} {
+		t.Run(strconv.Itoa(workers), func(t *testing.T) { testFanoutSocketOwnership(t, workers) })
+	}
+}
+
+func testFanoutSocketOwnership(t *testing.T, workers int) {
 	h := newHarnessWorkers(t, workers)
 	defer h.e.Close()
 	tx := &fanoutCoverageTransport{

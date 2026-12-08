@@ -2,6 +2,7 @@ package engine
 
 import (
 	"math"
+	"runtime"
 
 	"trash-panda/internal/protocol"
 	"trash-panda/internal/terrain"
@@ -40,6 +41,11 @@ func (e *Engine) fanout() {
 
 func (e *Engine) fanLoop(w *fanWorker) {
 	defer e.poolWG.Done()
+	if transport.PinningEnabled() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		transport.PinFanWorker(w.id)
+	}
 	for range w.start {
 		e.fanPlayers(w, e.active)
 		e.fanWG.Done()

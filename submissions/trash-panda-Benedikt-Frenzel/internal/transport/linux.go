@@ -4,6 +4,7 @@ package transport
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,6 +77,7 @@ func NewLinuxUDPAdapter(workers int) *LinuxUDPAdapter {
 	if workers < 1 {
 		workers = 1
 	}
+	pinOn.Store(true) // the production adapter opts into sibling pinning
 	a := &LinuxUDPAdapter{
 		fds:     make([]int, MaxPorts),
 		ports:   make([]int, MaxPorts),
@@ -427,6 +429,11 @@ func (a *LinuxUDPAdapter) SendWaitStats() (waits, nanos uint64) {
 // recvLoop reads one socket with recvmmsg until Close.
 func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 	defer a.wg.Done()
+	if PinningEnabled() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		PinRecvWorker(sock)
+	}
 
 	bufs := make([][]byte, recvBatch)
 	iovs := make([]unix.Iovec, recvBatch)

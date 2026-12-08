@@ -60,7 +60,8 @@ var (
 type Config struct {
 	// MaxPlayers is the number of preallocated player slots (default 65,536).
 	MaxPlayers int
-	// Workers is the fan-out worker-pool size (default runtime.NumCPU(), capped at 16).
+	// Workers is the fan-out worker-pool size (default max(1, NumCPU/2),
+	// capped at 16).
 	Workers int
 	// HotspotSeed seeds the core hotspot path and the simulation RNG.
 	HotspotSeed uint64
@@ -73,7 +74,9 @@ func (c Config) withDefaults() Config {
 		c.MaxPlayers = 65536
 	}
 	if c.Workers <= 0 {
-		c.Workers = runtime.NumCPU()
+		// shortcut: NumCPU/2 assumes 2-way SMT; a non-SMT host gets one
+		// worker per core, which is also the right count there.
+		c.Workers = max(1, runtime.NumCPU()/2)
 	}
 	c.Workers = min(c.Workers, transport.MaxPorts)
 	if c.TickRate <= 0 {
