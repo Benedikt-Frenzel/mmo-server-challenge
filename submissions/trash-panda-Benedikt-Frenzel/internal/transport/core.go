@@ -25,12 +25,13 @@ const (
 	// seg and nseg are u8: 255 datagrams is the most a snapshot can name.
 	maxSegs = 255
 
-	// tickScratchCap is one worker's packed-tick scratch: a whole 13k-datagram
-	// tick fits without allocating or resetting it mid-tick.
+	// tickScratchCap is one worker's packed-tick scratch: 8 MiB, enough for a
+	// whole 13k-datagram tick, so it is reset only when the worker flushes.
 	tickScratchCap = 8 << 20
 
-	// maxPackBytes bounds one session's packed tick, so SendTickBatch can
-	// reserve that much scratch and pack never reallocates it.
+	// maxPackBytes bounds one session's packed tick (255 datagrams x 1,400 B =
+	// 357,000 B). SendTickBatch flushes the worker early when less room than
+	// this remains, so pack never reallocates the scratch under live iovecs.
 	maxPackBytes = maxSegs * protocol.DGramMax
 
 	// Admission and per-shard inbound bounds: a flood can never grow the

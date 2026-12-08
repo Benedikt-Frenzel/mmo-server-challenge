@@ -384,10 +384,13 @@ func TestLinuxGSOTrainSplit(t *testing.T) {
 	a := NewLinuxUDPAdapter(1)
 	a.gso.Store(true)
 	const segments = 41
-	var buf [protocol.DGramMax]byte
+	// One contiguous buffer, like the pack scratch: every segment is a full
+	// DGramMax datagram.
+	buf := make([]byte, segments*protocol.DGramMax)
 	for seg := uint8(0); seg < segments; seg++ {
-		d, _ := protocol.AppendDataHeader(buf[:0], 16, 0, 1, 1, seg, segments)
-		a.emit(0, 0, addrA, d[:protocol.DGramMax])
+		base := buf[int(seg)*protocol.DGramMax : (int(seg)+1)*protocol.DGramMax]
+		protocol.AppendDataHeader(base[:0], 16, 0, 1, 1, seg, segments)
+		a.emit(0, 0, addrA, base)
 	}
 
 	b := &a.workers[0].batches[0]
@@ -434,23 +437,33 @@ func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
 	}
 
 	// One three-segment tick per (worker, sock), queued before any flush. The
-	// segments are DGramMax and adjacent in one buffer, like the pack scratch,
-	// so the plain fallback resends them one by one.
+	// two full segments and the short final one are adjacent in one buffer,
+	// like the pack scratch, so the plain fallback resends them one by one.
+	const segments = 3
+	const lastLen = 137
 	var ticks [2][]byte
 	for i := range pairs {
-		buf := make([]byte, 3*protocol.DGramMax)
-		for seg := uint8(0); seg < 3; seg++ {
-			base := buf[int(seg)*protocol.DGramMax : (int(seg)+1)*protocol.DGramMax]
+		buf := make([]byte, (segments-1)*protocol.DGramMax+lastLen)
+		for seg := uint8(0); seg < segments; seg++ {
+			start := int(seg) * protocol.DGramMax
+			end := start + protocol.DGramMax
+			if seg == segments-1 {
+				end = start + lastLen
+			}
+			base := buf[start:end]
 			for k := protocol.DataHdr; k < len(base); k++ {
 				base[k] = seg + 1 // payload identifies its segment in the fallback
 			}
-			protocol.AppendDataHeader(base[:0], uint32(i+1), 0, 1, 1, seg, 3)
+			protocol.AppendDataHeader(base[:0], uint32(i+1), 0, 1, 1, seg, segments)
 			a.emit(i, i, addrA, base)
 		}
 		ticks[i] = buf
 		b := &a.workers[i].batches[i]
 		if b.n != 1 || !b.gso {
 			t.Fatalf("socket %d queued %d messages, gso=%t, want one train", i, b.n, b.gso)
+		}
+		if want := (segments-1)*protocol.DGramMax + lastLen; b.iovs[0].Len != uint64(want) {
+			t.Fatalf("socket %d train iovec is %d bytes, want %d", i, b.iovs[0].Len, want)
 		}
 		b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
 		// Break the control message the way a kernel without UDP_SEGMENT
@@ -464,17 +477,22 @@ func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
 
 	buf := make([]byte, protocol.DGramMax+1)
 	for i := range pairs {
-		for seg := 0; seg < 3; seg++ {
+		for seg := 0; seg < segments; seg++ {
+			wantLen := protocol.DGramMax
+			if seg == segments-1 {
+				wantLen = lastLen
+			}
 			n, err := unix.Read(pairs[i][1], buf)
 			if err != nil {
 				t.Fatalf("socket %d read segment %d: %v", i, seg, err)
 			}
-			if n != protocol.DGramMax ||
-				buf[protocol.NsegAt-1] != byte(seg) || buf[protocol.NsegAt] != 3 {
-				t.Fatalf("socket %d segment %d: %d bytes, seg %d nseg %d", i, seg, n,
-					buf[protocol.NsegAt-1], buf[protocol.NsegAt])
+			if n != wantLen ||
+				buf[protocol.NsegAt-1] != byte(seg) || buf[protocol.NsegAt] != segments {
+				t.Fatalf("socket %d segment %d: %d bytes, seg %d nseg %d; want %d bytes",
+					i, seg, n, buf[protocol.NsegAt-1], buf[protocol.NsegAt], wantLen)
 			}
-			if !bytes.Equal(buf[:n], ticks[i][seg*protocol.DGramMax:(seg+1)*protocol.DGramMax]) {
+			off := seg * protocol.DGramMax
+			if !bytes.Equal(buf[:n], ticks[i][off:off+wantLen]) {
 				t.Fatalf("socket %d segment %d: fallback bytes differ from the queued scratch", i, seg)
 			}
 		}
@@ -499,21 +517,147 @@ func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
 func TestLinuxTwoTrainsOneBatch(t *testing.T) {
 	a := NewLinuxUDPAdapter(1)
 	a.gso.Store(true)
+	const segments = 3
 	for sid := uint32(1); sid <= 2; sid++ {
-		for seg := uint8(0); seg < 3; seg++ {
-			d, _ := protocol.AppendDataHeader(nil, sid, 0, 1, 1, seg, 3)
-			a.emit(0, 0, addrA, d)
+		// Each train is one contiguous buffer of full-size segments, like the
+		// pack scratch.
+		buf := make([]byte, segments*protocol.DGramMax)
+		for seg := uint8(0); seg < segments; seg++ {
+			base := buf[int(seg)*protocol.DGramMax : (int(seg)+1)*protocol.DGramMax]
+			protocol.AppendDataHeader(base[:0], sid, 0, 1, 1, seg, segments)
+			a.emit(0, 0, addrA, base)
 		}
 	}
 	b := &a.workers[0].batches[0]
 	if b.n != 2 {
 		t.Fatalf("b.n = %d, want 2 (one train per client)", b.n)
 	}
-	if b.segs[0] != 3 || b.segs[1] != 3 {
-		t.Fatalf("segs = %d, want two 3-segment trains", b.segs[:2])
+	if b.segs[0] != segments || b.segs[1] != segments {
+		t.Fatalf("segs = %d, want two %d-segment trains", b.segs[:2], segments)
+	}
+	if b.iovs[0].Len != segments*protocol.DGramMax || b.iovs[1].Len != segments*protocol.DGramMax {
+		t.Fatalf("train iovecs are %d and %d bytes, want %d",
+			b.iovs[0].Len, b.iovs[1].Len, segments*protocol.DGramMax)
 	}
 	if b.open {
 		t.Fatal("batch left a train open")
+	}
+}
+
+// queuedWire copies the datagrams a batch will hand the kernel, split at
+// DGramMax exactly like GSO does for a multi-segment iovec.
+func queuedWire(b *txBatch) [][]byte {
+	var out [][]byte
+	for i := 0; i < b.n; i++ {
+		p := unsafe.Slice(b.iovs[i].Base, int(b.iovs[i].Len))
+		for q := 0; q < len(p); q += protocol.DGramMax {
+			out = append(out, append([]byte(nil), p[q:min(q+protocol.DGramMax, len(p))]...))
+		}
+	}
+	return out
+}
+
+// readWire reads n datagrams from a loopback client, preserving boundaries.
+func readWire(t *testing.T, conn *net.UDPConn, n int) [][]byte {
+	t.Helper()
+	out := make([][]byte, n)
+	buf := make([]byte, protocol.DGramMax+1)
+	for i := range out {
+		nr, err := conn.Read(buf)
+		if err != nil {
+			t.Fatalf("read datagram %d/%d: %v", i, n, err)
+		}
+		if nr > protocol.DGramMax {
+			t.Fatalf("datagram %d is %d bytes, past DGramMax", i, nr)
+		}
+		out[i] = append([]byte(nil), buf[:nr]...)
+	}
+	return out
+}
+
+// TestLinuxScratchOverflowTwoSockets runs the overflow path on real sockets:
+// two clients' multi-datagram ticks are queued on one worker, then a third
+// send flushes and resets the scratch before packing. Both queued ticks must
+// arrive byte for byte and the post-reset tick must follow intact.
+func TestLinuxScratchOverflowTwoSockets(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+
+	conns := [2]*net.UDPConn{}
+	sids := [2]uint32{}
+	for i := range conns {
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(i)})
+		if err != nil {
+			t.Fatalf("DialUDP %d: %v", i, err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conns[i] = conn
+		sids[i] = handshakeLinux(t, conn)
+	}
+	a.DrainInbound(nil)
+
+	snapshot := func(tick uint32, fill byte) []byte {
+		const records = 250 // three datagrams: the last one is short
+		recs := make([]byte, records*protocol.StateRecordSize)
+		for i := range recs {
+			recs[i] = fill
+		}
+		d := protocol.AppendState(nil, tick, recs)
+		return protocol.AppendTickEnd(d, tick, 1, 0, 0, 0, 0)
+	}
+	snapA, snapB, snapC := snapshot(1, 0xA0), snapshot(1, 0xB0), snapshot(2, 0xC0)
+
+	// Queue one multi-datagram tick on each socket, both on worker 0.
+	a.SendTickBatch(0, sids[0], 1, nil, snapA)
+	a.SendTickBatch(0, sids[1], 1, nil, snapB)
+	wantA := queuedWire(&a.workers[0].batches[0])
+	wantB := queuedWire(&a.workers[0].batches[1])
+	if len(wantA) < 2 || len(wantB) < 2 {
+		t.Fatalf("queued %d and %d datagrams, want multi-datagram ticks", len(wantA), len(wantB))
+	}
+
+	// Leave less than one session's worth of room: the next send must flush
+	// both sockets' batches and reset the scratch before it packs.
+	live := a.scratch[0]
+	a.scratch[0] = live[: len(live) : len(live)+maxPackBytes-1]
+	a.SendTickBatch(0, sids[0], 2, nil, snapC)
+
+	gotA := readWire(t, conns[0], len(wantA))
+	gotB := readWire(t, conns[1], len(wantB))
+	for i := range wantA {
+		if !bytes.Equal(gotA[i], wantA[i]) {
+			t.Fatalf("socket 0 datagram %d: pre-reset bytes differ", i)
+		}
+	}
+	for i := range wantB {
+		if !bytes.Equal(gotB[i], wantB[i]) {
+			t.Fatalf("socket 1 datagram %d: pre-reset bytes differ", i)
+		}
+	}
+
+	wantC := queuedWire(&a.workers[0].batches[0])
+	if len(wantC) < 2 {
+		t.Fatalf("post-reset tick queued %d datagrams, want multi-datagram", len(wantC))
+	}
+	a.FlushWorker(0)
+	gotC := readWire(t, conns[0], len(wantC))
+	for i := range wantC {
+		if !bytes.Equal(gotC[i], wantC[i]) {
+			t.Fatalf("post-reset datagram %d differs", i)
+		}
+		data := decodeData(t, gotC[i])
+		if data.Session != sids[0] || data.Tick != 2 {
+			t.Fatalf("post-reset datagram %d header = session %d tick %d", i, data.Session, data.Tick)
+		}
+	}
+	if len(a.scratch[0]) != 0 {
+		t.Fatalf("scratch holds %d bytes after FlushWorker", len(a.scratch[0]))
 	}
 }
 
