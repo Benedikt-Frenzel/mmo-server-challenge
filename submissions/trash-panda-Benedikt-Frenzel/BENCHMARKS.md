@@ -118,13 +118,7 @@ A loopback microbenchmark sending 1,400-byte datagrams with `sendmmsg`:
 | GSO, 4 segments/message | 964k |
 | GSO, 8 segments/message | 1.52M |
 
-GSO roughly doubles to triples datagram throughput per sender thread, but it
-only pays off when one client's tick spans several datagrams. In the passing
-range that is ~1.1–1.5 datagrams per client-tick, so most clients get no
-benefit; the dense hotspot crowd (2.5+) is where it would help. It also needs
-every segment but the last padded to a fixed size (extra bytes) and a cmsg per
-message. Not adopted now; it is the first follow-up if the official box needs
-more send headroom.
+GSO roughly doubles to triples datagram throughput per sender thread on the dense hotspot crowd (2.5+ datagrams/client-tick), at the cost of zero-padding non-final segments to MSS and one cmsg per message. Adopted in M4 (`#12`) with automatic multi-socket fallback when a kernel/NIC rejects `UDP_SEGMENT`.
 
 ## Recommended settings
 
@@ -162,6 +156,18 @@ Measured with a dedicated `c6in.2xlarge` server (8 vCPU, 16 GiB RAM, 12.5 Gbps N
 | **M4 (`07a36ab`)** | Ramp (`10k +2k/60s`) | **12,500** | **PASS** | **5 / 14 / 24 ms** | **100.000%** (9.48M) | 40.9 KB/player/s |
 | **M4 (`07a36ab`)** | 5-min Hold (`300s`) | 13,000 | FAIL (p99 only) | 7 / **30** / 249 ms | 100.000% (78.5M) | 45.2 KB/player/s |
 | **M4 (`07a36ab`)** | **5-min Hold (`300s`)** | **12,000** | **PASS** | **6 / 19 / 26 ms** | **100.000%** (73.1M) | **42.1 KB/player/s** |
+| **M5 (`f3d43b9`)** | **Ramp (`12k +2k/60s`)** | **14,000** | **PASS** | **10 / 17 / 20 ms** | **100.000%** (7.30M) | **47.5 KB/player/s** |
+| M5 (`f3d43b9`, `w=4` pinned) | 5-min Hold (`300s`) | 13,000 | FAIL (peak 60.2 ms) | 11 / 2001 / 2001 ms | 100.000% (68.4M) | 51.6 KB/player/s |
+| M5 (`f3d43b9`, `w=8` half-pin) | 5-min Hold (`300s`) | 13,000 | FAIL (p99 only) | 8 / 27 / 273 ms | 100.000% (69.7M) | 52.5 KB/player/s |
+| M5 (`f3d43b9`, `w=8` unpinned) | 5-min Hold (`300s`) | 13,000 | FAIL (p99 only) | 7 / **25** / **232 ms** | 100.000% (68.5M) | 51.6 KB/player/s |
+| **M5 (`w=8` unpinned)** | **5-min Hold (`300s`)** | **12,500** | **PASS** | **7 / 20 / 27 ms** | **100.000%** (64.8M) | **49.1 KB/player/s** |
+
+### M5 Improvements & Empirical A/B on `c6in.2xlarge` (`07a36ab` → M5)
+
+1. **Zero-copy `sendmmsg` / GSO scratch (`#15`):** Each fan-out worker's 8 MiB pack scratch stays live across the tick (`sendmmsg` iovecs and GSO trains point straight at it) and resets only in `FlushWorker` (or on mid-tick cap flush), removing the per-byte copy into `txBatch.data`.
+2. **Grid-order `STATE` prebuild + interior-cell skip (`#14`):** Prebuilt each player's 13-byte `STATE` record once per tick in spatial grid order, skipped per-player distance checks for cells fully inside the 50/150 AOI circle, and emitted 105-record datagram-sized `STATE` frames (keeping reliable-segment filling intact so GSO never zero-pads near-empty reliable segments).
+3. **`GOAMD64=v3` (amd64 only) + `-pgo=auto` (`#17`):** Enabled `GOAMD64=v3` on `x86_64` (unset on `arm64`) with a committed 19 KB `cmd/trash-panda/default.pgo` captured from a 13k hold; `TestStepParity` stays bit-exact via explicit `float32(...)` rounding in `terrain.Step`.
+4. **Why `#16` (`NumCPU/2` + sibling pinning) was reverted after AWS A/B:** On `c6in.2xlarge` (4 physical cores / 8 vCPUs), the 13k hotspot peak is kernel `sendmmsg`-bound, not L2-cache-bound. Restricting fan-out to 4 pinned primary siblings left the 4 SMT siblings underutilized during `sendmmsg` and regressed the 13k hold peak from 50.35 ms (M4) to **60.20 ms** (`p95 2001 / p99 2001 ms`, 0.98% missed ticks). Restoring `runtime.NumCPU()` (8 unpinned workers) improved 13k over M4 (`p95 25 / p99 232 ms`, 0% missed ticks) and passed the **12,500-player 5-min hold** (`p50 7 / p95 20 / p99 27 ms`, `64.77M` visibility checks at 100.000%, `0` drops, `0` violations, ~5.2 Gbps sustained UDP). Official ramp rose from **12,500 → 14,000 PASS** (`p50 10 / p95 17 / p99 20 ms`).
 
 ### M4 Improvements Verified on `c6in.2xlarge` (`a2f0f50` → `07a36ab`)
 

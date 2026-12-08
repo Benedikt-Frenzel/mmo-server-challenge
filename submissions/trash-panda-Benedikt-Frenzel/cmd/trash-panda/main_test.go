@@ -74,8 +74,8 @@ func TestParseConfigRejectsZeroPortAndWorkers(t *testing.T) {
 	}
 }
 
-// TestParseConfigWorkersDefaultAndOverride pins the half-the-logical-CPUs
-// default and checks that an explicit --workers flag still wins.
+// TestParseConfigWorkersDefaultAndOverride pins the NumCPU default (capped at
+// MaxPorts) and checks that an explicit --workers flag still wins.
 func TestParseConfigWorkersDefaultAndOverride(t *testing.T) {
 	t.Setenv("PORT", "")
 	t.Setenv("HOTSPOT_SEED", "")
@@ -83,15 +83,15 @@ func TestParseConfigWorkersDefaultAndOverride(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseConfig: %v", err)
 	}
-	if want := min(max(1, runtime.NumCPU()/2), transport.MaxPorts); cfg.workers != want {
+	if want := min(max(1, runtime.NumCPU()), transport.MaxPorts); cfg.workers != want {
 		t.Errorf("default workers = %d, want %d", cfg.workers, want)
 	}
-	cfg, err = parseConfig([]string{"--workers", "8"})
+	cfg, err = parseConfig([]string{"--workers", "4"})
 	if err != nil {
-		t.Fatalf("parseConfig --workers 8: %v", err)
+		t.Fatalf("parseConfig --workers 4: %v", err)
 	}
-	if cfg.workers != 8 {
-		t.Errorf("--workers 8 = %d, want 8", cfg.workers)
+	if cfg.workers != 4 {
+		t.Errorf("--workers 4 = %d, want 4", cfg.workers)
 	}
 }
 

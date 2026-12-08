@@ -408,7 +408,7 @@ func findCell(m *terrain.Map, pred func(mask uint8) bool) (int, int, bool) {
 
 func TestConfigWorkerDefault(t *testing.T) {
 	got := Config{}.withDefaults().Workers
-	want := min(max(1, runtime.NumCPU()/2), transport.MaxPorts)
+	want := min(max(1, runtime.NumCPU()), transport.MaxPorts)
 	if got != want {
 		t.Errorf("default Workers = %d, want %d", got, want)
 	}

@@ -8,11 +8,6 @@ import (
 	"trash-panda/internal/transport"
 )
 
-// fanPinner is the optional transport seam for sibling-aware fan-out pinning.
-type fanPinner interface {
-	PinFanWorker(workerIdx int) func()
-}
-
 // fanWorker is one goroutine of the fixed fan-out pool, with its own scratch
 // so workers never share writable memory.
 type fanWorker struct {
@@ -45,16 +40,7 @@ func (e *Engine) fanout() {
 
 func (e *Engine) fanLoop(w *fanWorker) {
 	defer e.poolWG.Done()
-	first := true
 	for range w.start {
-		if first {
-			// The transport is read after the first start signal so a test
-			// harness that swaps e.tx before ticking wins the happens-before.
-			if p, ok := e.tx.(fanPinner); ok {
-				defer p.PinFanWorker(w.id)()
-			}
-			first = false
-		}
 		e.fanPlayers(w, e.active)
 		e.fanWG.Done()
 	}

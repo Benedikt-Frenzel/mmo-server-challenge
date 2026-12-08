@@ -69,7 +69,6 @@ type LinuxUDPAdapter struct {
 	once    sync.Once
 	wg      sync.WaitGroup
 	workers []linuxWorker
-	pin     topology
 }
 
 // NewLinuxUDPAdapter builds an adapter with one send batch per fan-out worker.
@@ -87,7 +86,6 @@ func NewLinuxUDPAdapter(workers int) *LinuxUDPAdapter {
 	}
 	a.core = newCore(workers, MaxPorts, time.Now, a.send, a.emit)
 	a.core.flush = a.FlushWorker
-	a.pin = adapterTopology()
 	for w := range a.workers {
 		for s := range a.workers[w].batches {
 			b := &a.workers[w].batches[s]
@@ -429,7 +427,6 @@ func (a *LinuxUDPAdapter) SendWaitStats() (waits, nanos uint64) {
 // recvLoop reads one socket with recvmmsg until Close.
 func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 	defer a.wg.Done()
-	defer a.pinRecvWorker(sock)()
 
 	bufs := make([][]byte, recvBatch)
 	iovs := make([]unix.Iovec, recvBatch)
