@@ -10,8 +10,11 @@ export CGO_ENABLED=0
 export GOTOOLCHAIN=local
 
 # amd64 hosts get v3 (AVX2/BMI2); arm64 and any explicit cross GOARCH stay clean.
-if [ "$(uname -m)" = x86_64 ] && [ "${GOARCH:-amd64}" = amd64 ]; then
+TARGET_ARCH=$(go env GOARCH)
+if [ "$TARGET_ARCH" = amd64 ] && [ "$(uname -m)" = x86_64 ]; then
 	export GOAMD64=v3
+else
+	unset GOAMD64
 fi
 
 go build -pgo=auto -ldflags="-s -w" -o trash-panda ./cmd/trash-panda
