@@ -150,3 +150,22 @@ more send headroom.
   4,397/4,711 (93%) within 1.5 radii. Map rule 6 (≥50%) passes, but the
   early-period 54% is a thin margin: wider avenues from the outer districts
   would make it safer.
+
+## AWS `c6in.2xlarge` Official 2-Box Results (`us-east-1` Cluster Placement Group)
+
+Measured with a dedicated `c6in.2xlarge` server (8 vCPU, 16 GiB RAM, 12.5 Gbps NIC, Ubuntu 24.04.5 LTS, `ops/tune-linux.sh` + `setup.sh`, `GOGC=400 GOMEMLIMIT=12GiB`) and a `c6in.4xlarge` load generator (16 vCPU, 32 GiB RAM, 25 Gbps NIC) in the same Cluster Placement Group over private VPC UDP (`7000–7015`).
+
+| Build | Mode | Players | Verdict | Tick jitter (p50 / p95 / p99) | Visibility | Bandwidth (tie-break) |
+|---|---|---:|---|---|---|---|
+| Pre-M4 (`a2f0f50`) | Ramp (`8k +2k/60s`) | 10,000 | **PASS** | 7 / 13 / 16 ms | 100.000% (3.39M) | 30.9 KB/player/s |
+| Pre-M4 (`a2f0f50`) | 5-min Hold (`300s`) | 10,000 | FAIL | 8 / 304 / 310 ms | 100.000% (57.3M) | 37.6 KB/player/s |
+| **M4 (`07a36ab`)** | Ramp (`10k +2k/60s`) | **12,500** | **PASS** | **5 / 14 / 24 ms** | **100.000%** (9.48M) | 40.9 KB/player/s |
+| **M4 (`07a36ab`)** | 5-min Hold (`300s`) | 13,000 | FAIL (p99 only) | 7 / **30** / 249 ms | 100.000% (78.5M) | 45.2 KB/player/s |
+| **M4 (`07a36ab`)** | **5-min Hold (`300s`)** | **12,000** | **PASS** | **6 / 19 / 26 ms** | **100.000%** (73.1M) | **42.1 KB/player/s** |
+
+### M4 Improvements Verified on `c6in.2xlarge` (`a2f0f50` → `07a36ab`)
+
+1. **Catch-up tick schedule (`#10`):** Replaced `time.Ticker` with an absolute-deadline `time.Timer` catch-up loop, eliminating permanent +300 ms schedule slips after brief density spikes.
+2. **Open hotspot map (`#11`):** Opened park interiors (`mask 3`) and shrank buildings to 4×4, cutting tight hotspot cells (<85% Layer 0 within 300 units) from 37% to **0 / 156,016 (0.00%)** and raising hotspot arrival to **91% → 98% → 99% → 99% → 99%**.
+3. **Linux UDP GSO (`UDP_SEGMENT`, `#12`) + Socket-pinned 4-tick AOI (`#13`):** Batched multi-datagram player ticks into single `UDP_SEGMENT` sends (up to 40 segments / 56 KB) and split AOI into 20 Hz near (`r <= 50`) + 5 Hz per-viewer far (`r <= 155`) pinned 1-to-1 per UDP socket.
+4. **12,000-player 5-min hold counters (`07a36ab`):** `72,013,159` ticks, `0` missed ticks, `0` drops, `0` protocol violations, `0` UDP gaps/partials, `73,149,101` visibility checks (100.000%), `118,893,403` position checks (0 wrong), `509,183` `USE` rolls (odds PASS), `763/763` locked-layer probes (`REJECT 17`), `208.50 GB` / `204.44M` datagrams delivered (**5.56 Gbps / 681k dgrams/s**).
