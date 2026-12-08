@@ -317,6 +317,49 @@ func AppendState(dst []byte, tick uint32, records []byte) []byte {
 	return end(dst, at)
 }
 
+// AppendStateGrid appends a STATE frame gathering the 13-byte records at the
+// given grid indexes, in order. dst grows at most once; the caller keeps the
+// frame within one datagram. Consecutive indexes are copied as one run.
+func AppendStateGrid(dst []byte, tick uint32, records []byte, idx []uint32) []byte {
+	dst, at := begin(dst, OpState)
+	dst = appendU32(dst, tick)
+	dst = appendU16(dst, uint16(len(idx)))
+	start := len(dst)
+	need := len(idx) * StateRecordSize
+	if cap(dst)-len(dst) < need {
+		dst = append(dst, make([]byte, need)...)
+	} else {
+		dst = dst[:len(dst)+need]
+	}
+	p := start
+	if len(idx) == 0 {
+		return end(dst, at)
+	}
+	// A dense cell run is often the whole frame; copy it in one go.
+	if last := idx[len(idx)-1]; last >= idx[0] && int(last-idx[0]) == len(idx)-1 {
+		off := int(idx[0]) * StateRecordSize
+		copy(dst[p:p+need], records[off:off+need])
+		return end(dst, at)
+	}
+	for i := 0; i < len(idx); {
+		first := idx[i]
+		j := i + 1
+		for j < len(idx) && idx[j] == idx[j-1]+1 {
+			j++
+		}
+		off := int(first) * StateRecordSize
+		n := (j - i) * StateRecordSize
+		if n == StateRecordSize {
+			copy(dst[p:p+StateRecordSize], records[off:off+StateRecordSize])
+		} else {
+			copy(dst[p:p+n], records[off:off+n])
+		}
+		p += n
+		i = j
+	}
+	return end(dst, at)
+}
+
 // AppendLeave appends a LEAVE frame.
 func AppendLeave(dst []byte, tick uint32, ids []uint32) []byte {
 	dst, at := begin(dst, OpLeave)

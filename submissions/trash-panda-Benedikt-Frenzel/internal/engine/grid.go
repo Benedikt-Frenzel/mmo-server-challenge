@@ -1,16 +1,20 @@
 package engine
 
-import "trash-panda/internal/terrain"
+import (
+	"trash-panda/internal/protocol"
+	"trash-panda/internal/terrain"
+)
 
 // spatialGrid is the 400x400 counting-sort bucket grid: every active player
 // lands in the cell of its position, and each cell's entries are contiguous.
 // The player fields are stored alongside the slots so a cell scan reads memory
-// in order.
+// in order, and the packed STATE record is prebuilt for grid-index gathers.
 type spatialGrid struct {
 	start  []uint32 // cells+1 prefix offsets into the entry arrays
 	slot   []uint32
 	px, py []float32
 	gid    []uint32
+	rec    []byte   // 13-byte STATE record per entry, in grid order
 	cursor []uint32 // per-cell write positions while filling
 }
 
@@ -22,6 +26,7 @@ func newGrid(maxPlayers int) spatialGrid {
 		px:     make([]float32, maxPlayers),
 		py:     make([]float32, maxPlayers),
 		gid:    make([]uint32, maxPlayers),
+		rec:    make([]byte, maxPlayers*protocol.StateRecordSize),
 		cursor: make([]uint32, cells),
 	}
 }
@@ -50,6 +55,8 @@ func (g *spatialGrid) build(e *Engine) {
 		g.px[k] = e.x[s]
 		g.py[k] = e.y[s]
 		g.gid[k] = e.id[s]
+		off := int(k) * protocol.StateRecordSize
+		protocol.AppendStateRecord(g.rec[off:off], e.id[s], e.x[s], e.y[s], e.flags[s])
 	}
 }
 

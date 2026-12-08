@@ -38,10 +38,11 @@ const (
 	useTotalWeight = 1000
 	useCooldown    = 20
 
-	// Frames per STATE/LEAVE message: STATE is split across datagrams by the
-	// transport, LEAVE must stay inside one reliable message.
-	stateChunk = 1024
-	leaveChunk = 256
+	// STATE frames carry one datagram's worth of records (9-byte header), so
+	// the transport never resplits them; LEAVE must stay inside one reliable
+	// message.
+	stateFrameRecords = (protocol.DGramMax - protocol.DataHdr - 9) / protocol.StateRecordSize
+	leaveChunk        = 256
 
 	// REJECT reasons (docs/PROTOCOL.md -> core frames).
 	rejectBadState    = 1
@@ -176,7 +177,6 @@ type Engine struct {
 	active   []int32
 
 	grid spatialGrid
-	recs []byte
 	// extScratch is the per-tick joined-player view handed to Rules.OnTick.
 	extScratch []PlayerExt
 	// bcasts are this tick's queued broadcasts, flushed over the grid; their
@@ -228,7 +228,6 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 		free:      make([]int32, 0, n),
 		active:    make([]int32, 0, n),
 		grid:      newGrid(n),
-		recs:      make([]byte, n*protocol.StateRecordSize),
 
 		nextID: 1,
 	}
@@ -237,6 +236,9 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 	}
 	e.hotspot = m.NewHotspotPath(cfg.HotspotSeed)
 	e.workers = make([]*fanWorker, cfg.Workers)
+	// A viewer's index/record scratch holds every active player at worst, so
+	// size it once: growing it during the first packed tick would allocate.
+	unrelCap := n*protocol.StateRecordSize + (n/stateFrameRecords+1)*9 + 32
 	for i := range e.workers {
 		e.workers[i] = &fanWorker{
 			id:     i,
@@ -244,7 +246,8 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 			stamp:  make([]uint64, n),
 			next:   make([]uint64, 0, 64),
 			leaves: make([]uint32, 0, 64),
-			recs:   make([]byte, 0, 256),
+			idx:    make([]uint32, 0, n),
+			unrel:  make([]byte, 0, unrelCap),
 		}
 	}
 	if cfg.Workers > 1 {
@@ -371,7 +374,6 @@ func (e *Engine) StepTick(now time.Time) {
 	if e.rules != nil {
 		e.tickRules()
 	}
-	e.encodeRecords()
 	e.fanout()
 	e.tick++
 }
@@ -696,14 +698,6 @@ func (e *Engine) broadcastNear(x, y, radius float32, frame []byte) {
 func (e *Engine) BroadcastAll(frame []byte) {
 	for _, s := range e.active {
 		e.rel[s] = append(e.rel[s], frame...)
-	}
-}
-
-// encodeRecords writes every active player's 13-byte STATE record once.
-func (e *Engine) encodeRecords() {
-	for _, s := range e.active {
-		off := int(s) * protocol.StateRecordSize
-		protocol.AppendStateRecord(e.recs[off:off], e.id[s], e.x[s], e.y[s], e.flags[s])
 	}
 }
 

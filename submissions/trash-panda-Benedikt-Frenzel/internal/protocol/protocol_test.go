@@ -230,6 +230,27 @@ func TestFrameStream(t *testing.T) {
 	}
 }
 
+func TestAppendStateGridGathersIndexes(t *testing.T) {
+	var recs []byte
+	for i := uint32(0); i < 6; i++ {
+		recs = AppendStateRecord(recs, i+100, float32(i), float32(i)+0.5, uint8(i))
+	}
+	for _, idx := range [][]uint32{
+		{0, 1, 2, 3, 4, 5}, // one contiguous run
+		{1, 3, 4, 5},       // gap
+		{5, 0, 2},          // unsorted still gathered in order
+	} {
+		var want []byte
+		for _, k := range idx {
+			want = append(want, recs[int(k)*StateRecordSize:int(k+1)*StateRecordSize]...)
+		}
+		got := AppendStateGrid(nil, 9, recs, idx)
+		if !bytes.Equal(got, AppendState(nil, 9, want)) {
+			t.Fatalf("idx %v: got %x", idx, got)
+		}
+	}
+}
+
 func TestDecodeClientFrame(t *testing.T) {
 	accepted := [][]byte{
 		AppendHelloFrame(nil, "bob"),

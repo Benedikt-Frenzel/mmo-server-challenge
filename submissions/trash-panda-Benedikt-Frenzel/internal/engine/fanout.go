@@ -17,7 +17,7 @@ type fanWorker struct {
 	stamp  []uint64 // per slot: generation | player id, sized MaxPlayers
 	next   []uint64 // players to append to the visible set, packed (id<<32 | slot)
 	leaves []uint32 // ids that left view
-	recs   []byte   // STATE records to send this tick
+	idx    []uint32 // grid indexes of this viewer's STATE records
 	unrel  []byte   // this viewer's unreliable snapshot
 }
 
@@ -62,7 +62,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 	vx, vy := e.x[v], e.y[v]
 	tick := e.tick
 	prev := e.vis[v]
-	w.recs = w.recs[:0]
+	w.idx = w.idx[:0]
 	w.next = w.next[:0]
 	w.leaves = w.leaves[:0]
 
@@ -78,8 +78,10 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 
 	full := (tick+e.id[v])%farEvery == 0
 	scan, scan2 := float32(nearRadius), float32(nearRadius2)
+	fastR2 := float32(nearRadius2)
 	if full {
-		scan, scan2 = aoiKeep, aoiKeep2
+		scan, scan2 = float32(aoiKeep), float32(aoiKeep2)
+		fastR2 = float32(aoiRadius2)
 	}
 
 	keptN := 0
@@ -89,6 +91,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 	// pruned by ddy > scan below).
 	rowLo := cellAxis(vy - scan - 0.01)
 	rowHi := cellAxis(vy + scan + 0.01)
+	half := float32(terrain.CellSize) / 2
 	for gy := rowLo; gy <= rowHi; gy++ {
 		top := float32(gy) * terrain.CellSize
 		bot := top + terrain.CellSize
@@ -107,6 +110,27 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		row := gy * terrain.Grid
 		a := g.start[row+x0]
 		b := g.start[row+x1+1]
+		if a == b {
+			continue
+		}
+		// [ia, ib) is the entry range of the cells whose far corner is inside
+		// the scan radius, so those players need no distance test.
+		var ia, ib uint32
+		fy := vy - (top + half)
+		if fy < 0 {
+			fy = -fy
+		}
+		fy += half
+		if fy*fy <= fastR2 {
+			if m := float32(math.Sqrt(float64(fastR2-fy*fy))) - 0.05; m >= 0 {
+				lo := max(int(math.Ceil(float64((vx-m)/terrain.CellSize))), x0)
+				hi := min(int(math.Floor(float64((vx+m)/terrain.CellSize)))-1, x1)
+				if lo <= hi {
+					ia = g.start[row+lo]
+					ib = g.start[row+hi+1]
+				}
+			}
+		}
 		slots := g.slot[a:b]
 		pxs := g.px[a:b]
 		pys := g.py[a:b]
@@ -116,11 +140,15 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 			if s == v {
 				continue
 			}
-			ddx := pxs[k] - vx
-			dey := pys[k] - vy
-			d2 := ddx*ddx + dey*dey
-			if d2 > scan2 {
-				continue
+			pos := a + uint32(k)
+			var d2 float32
+			if pos < ia || pos >= ib {
+				ddx := pxs[k] - vx
+				dey := pys[k] - vy
+				d2 = ddx*ddx + dey*dey
+				if d2 > scan2 {
+					continue
+				}
 			}
 			id := gids[k]
 			seen := w.stamp[s] == was|uint64(id)
@@ -130,7 +158,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 					continue
 				}
 				e.rel[v] = protocol.AppendInfo(e.rel[v], id, e.names[s])
-				w.addRecord(e, s)
+				w.idx = append(w.idx, a+uint32(k))
 				w.stamp[s] = kept | uint64(id)
 				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
 				continue
@@ -138,10 +166,10 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 			w.stamp[s] = kept | uint64(id)
 			if full {
 				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
-				w.addRecord(e, s)
+				w.idx = append(w.idx, a+uint32(k))
 				keptN++
 			} else {
-				w.addRecord(e, s)
+				w.idx = append(w.idx, a+uint32(k))
 			}
 		}
 	}
@@ -168,18 +196,13 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 	}
 
 	unrel := w.unrel[:0]
-	recs := w.recs
-	for len(recs) > 0 {
-		n := min(len(recs)/protocol.StateRecordSize, stateChunk)
-		unrel = protocol.AppendState(unrel, tick, recs[:n*protocol.StateRecordSize])
-		recs = recs[n*protocol.StateRecordSize:]
+	idx := w.idx
+	for len(idx) > 0 {
+		n := min(len(idx), stateFrameRecords)
+		unrel = protocol.AppendStateGrid(unrel, tick, g.rec, idx[:n])
+		idx = idx[n:]
 	}
 	unrel = protocol.AppendTickEnd(unrel, tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
 	w.unrel = unrel
 	e.tx.SendTickBatch(w.id, e.session[v], tick, e.rel[v], unrel)
-}
-
-func (w *fanWorker) addRecord(e *Engine, s int32) {
-	off := int(s) * protocol.StateRecordSize
-	w.recs = append(w.recs, e.recs[off:off+protocol.StateRecordSize]...)
 }
