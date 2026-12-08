@@ -763,6 +763,83 @@ func TestPackedStateCopiedWhole(t *testing.T) {
 	}
 }
 
+// TestSnapshotCapFallsBackToSplit pins the cap edge: 253 reliable segments
+// plus six INFO frames leave the 254th segment, so a 105-record STATE that
+// fits a datagram cannot get a final segment with TICK_END room. It must fall
+// back to the record splitter instead of dropping every STATE record.
+func TestSnapshotCapFallsBackToSplit(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	const infoCount = 6
+	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
+	rel := make([]byte, 0, 253*len(big)+infoCount*16)
+	for i := 0; i < 253; i++ {
+		rel = append(rel, big...)
+	}
+	for i := 0; i < infoCount; i++ {
+		rel = append(rel, protocol.AppendInfo(nil, uint32(100+i), "panda")...)
+	}
+	var recs []byte
+	for i := 0; i < 105; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	state := protocol.AppendState(nil, 7, recs)
+	tickEnd := protocol.AppendTickEnd(nil, 7, 0, 1, 2, 0, 0)
+
+	a.SendTickBatch(0, c.session, 7, rel, append(state, tickEnd...))
+	sent := takeOwned(a)
+	if len(sent) != maxSegs {
+		t.Fatalf("tick took %d datagrams, want %d", len(sent), maxSegs)
+	}
+	infos, stateRecs, tickEnds := 0, 0, 0
+	var lastOp uint8
+	for i, dg := range sent {
+		data := decodeData(t, dg)
+		if data.Seg != uint8(i) || data.NSeg != uint8(len(sent)) {
+			t.Fatalf("datagram %d seg/nseg = %d/%d, want %d/%d", i, data.Seg, data.NSeg, i, len(sent))
+		}
+		for _, r := range data.Rel {
+			for p := 0; p+2 <= len(r.Body); {
+				f, n, err := protocol.DecodeFrame(r.Body[p:])
+				if err != nil {
+					t.Fatalf("datagram %d rel: %v", i, err)
+				}
+				if f.Opcode == protocol.OpInfo {
+					infos++
+				}
+				p += n
+			}
+		}
+		for p := 0; p < len(data.Unrel); {
+			f, n, err := protocol.DecodeFrame(data.Unrel[p:])
+			if err != nil {
+				t.Fatalf("datagram %d unrel frame: %v", i, err)
+			}
+			switch f.Opcode {
+			case protocol.OpState:
+				stateRecs += len(f.Payload[6:]) / protocol.StateRecordSize
+			case protocol.OpTickEnd:
+				tickEnds++
+			}
+			lastOp = f.Opcode
+			p += n
+		}
+	}
+	if infos != infoCount {
+		t.Fatalf("INFO frames = %d, want %d", infos, infoCount)
+	}
+	if stateRecs != len(recs)/protocol.StateRecordSize {
+		t.Fatalf("STATE records = %d, want %d", stateRecs, len(recs)/protocol.StateRecordSize)
+	}
+	if tickEnds != 1 || lastOp != protocol.OpTickEnd {
+		t.Fatalf("TICK_END seen %d times, last frame %#x", tickEnds, lastOp)
+	}
+}
+
 func TestSnapshotSegmentCap(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)

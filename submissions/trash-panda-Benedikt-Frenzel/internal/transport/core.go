@@ -820,6 +820,17 @@ func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), em
 				free -= tickEndSize
 			}
 			if need > free {
+				// Near the segment cap a whole STATE frame may not fit in the
+				// current segment, and opening the final segment may leave no
+				// room for TICK_END. Split it across both rather than drop it.
+				if !splittable && op == protocol.OpState &&
+					len(f) > stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0 &&
+					(segs == maxSegs && free >= stateHdr+protocol.StateRecordSize ||
+						segs == maxSegs-1 && len(f) > payloadMax-tickEndSize) {
+					splittable = true
+					need = stateHdr + protocol.StateRecordSize
+					continue
+				}
 				if segs == maxSegs || need > payloadMax {
 					break
 				}
