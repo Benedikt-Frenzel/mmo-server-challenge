@@ -805,7 +805,10 @@ func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), em
 		if op == protocol.OpState && deferState {
 			continue
 		}
-		splittable := op == protocol.OpState && len(f) > stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0
+		// A STATE frame that fits a fresh datagram is copied whole; only an
+		// oversized one falls back to splitting and re-encoding its records.
+		splittable := op == protocol.OpState && len(f) > payloadMax &&
+			len(f) > stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0
 		recs := f[min(stateHdr, len(f)):]
 		need := len(f)
 		if splittable {

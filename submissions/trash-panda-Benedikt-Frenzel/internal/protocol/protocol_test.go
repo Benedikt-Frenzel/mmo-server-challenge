@@ -239,6 +239,7 @@ func TestAppendStateGridGathersIndexes(t *testing.T) {
 		{0, 1, 2, 3, 4, 5}, // one contiguous run
 		{1, 3, 4, 5},       // gap
 		{5, 0, 2},          // unsorted still gathered in order
+		{0, 2, 1, 3},       // must not be reordered by a contiguous check
 	} {
 		var want []byte
 		for _, k := range idx {

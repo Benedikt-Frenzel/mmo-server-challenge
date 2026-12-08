@@ -60,6 +60,15 @@ func (g *spatialGrid) build(e *Engine) {
 	}
 }
 
+// refreshFlags rewrites each packed record's flags byte in grid order after
+// Rules.OnTick commits hat/emote changes that happened after the grid build.
+func (g *spatialGrid) refreshFlags(e *Engine) {
+	last := protocol.StateRecordSize - 1
+	for k, s := range g.slot[:len(e.active)] {
+		g.rec[k*protocol.StateRecordSize+last] = e.flags[s]
+	}
+}
+
 // cellIndex is the row-major cell of a world position, clamped to the grid.
 func cellIndex(x, y float32) uint32 {
 	return uint32(cellAxis(y)*terrain.Grid + cellAxis(x))

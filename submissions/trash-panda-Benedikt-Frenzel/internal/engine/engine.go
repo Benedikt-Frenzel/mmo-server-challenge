@@ -373,6 +373,9 @@ func (e *Engine) StepTick(now time.Time) {
 	e.flushBroadcasts()
 	if e.rules != nil {
 		e.tickRules()
+		// OnTick may expire an emote or change a hat after the grid encoded
+		// this tick's STATE records; refresh their flags before fan-out.
+		e.grid.refreshFlags(e)
 	}
 	e.fanout()
 	e.tick++

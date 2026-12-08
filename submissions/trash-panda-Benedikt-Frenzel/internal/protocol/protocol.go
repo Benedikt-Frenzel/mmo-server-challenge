@@ -335,12 +335,6 @@ func AppendStateGrid(dst []byte, tick uint32, records []byte, idx []uint32) []by
 	if len(idx) == 0 {
 		return end(dst, at)
 	}
-	// A dense cell run is often the whole frame; copy it in one go.
-	if last := idx[len(idx)-1]; last >= idx[0] && int(last-idx[0]) == len(idx)-1 {
-		off := int(idx[0]) * StateRecordSize
-		copy(dst[p:p+need], records[off:off+need])
-		return end(dst, at)
-	}
 	for i := 0; i < len(idx); {
 		first := idx[i]
 		j := i + 1

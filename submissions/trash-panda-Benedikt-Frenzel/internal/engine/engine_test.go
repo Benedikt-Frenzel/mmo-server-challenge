@@ -176,6 +176,16 @@ func newHarnessN(t *testing.T, workers, maxPlayers int) *harness {
 	return h
 }
 
+func newHarnessRules(t *testing.T, rules Rules) *harness {
+	t.Helper()
+	m := terrain.Generate(1)
+	a := transport.NewInMemoryAdapter(1)
+	e := New(Config{MaxPlayers: 32, Workers: 1, HotspotSeed: 42}, m, a, rules)
+	h := &harness{t: t, e: e, a: a, m: m, now: time.Unix(1_000_000, 0)}
+	a.Tick(h.now)
+	return h
+}
+
 func (h *harness) addClient() *testClient {
 	i := len(h.clients)
 	c := newTestClient(h.t, h.a, i%transport.MaxPorts, uint16(40000+i), uint64(i+1))
@@ -288,6 +298,23 @@ func stateHas(fs []gotFrame, id uint32) bool {
 		}
 	}
 	return false
+}
+
+// stateFlags returns the packed flags byte of id's record in the tick's STATE.
+func stateFlags(fs []gotFrame, id uint32) (uint8, bool) {
+	for _, f := range fs {
+		if f.op != protocol.OpState {
+			continue
+		}
+		n := int(binary.LittleEndian.Uint16(f.payload[4:]))
+		for i := 0; i < n; i++ {
+			off := 6 + i*protocol.StateRecordSize
+			if binary.LittleEndian.Uint32(f.payload[off:]) == id {
+				return f.payload[off+protocol.StateRecordSize-1], true
+			}
+		}
+	}
+	return 0, false
 }
 
 // infoBeforeState reports whether the tick carried an INFO for id before its
@@ -634,6 +661,141 @@ func TestVisibilityNearEntryOffCycle(t *testing.T) {
 		if countOp(fs, protocol.OpInfo) != 0 {
 			t.Fatalf("tick %d: duplicate INFO for a visible near player", h.e.tick-1)
 		}
+	}
+}
+
+// TestInteriorCellUnseenAtEntryEdgeFullCycle puts an unseen player just past
+// the 150-unit entry radius inside a cell the interior test could over-claim:
+// a full-cycle scan must still send neither INFO nor STATE.
+func TestInteriorCellUnseenAtEntryEdgeFullCycle(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 9000, 9000
+	idA, idB := h.e.id[sa], h.e.id[sb]
+
+	for (h.e.tick+idA)%farEvery != 0 {
+		h.step()
+	}
+	h.e.x[sb], h.e.y[sb] = 1149, 1024 // 150.9 units: past the entry radius
+	tick := h.e.tick
+	fs := framesFor(h.step(), a.session)
+	if (tick+idA)%farEvery != 0 {
+		t.Fatal("not a full-cycle tick")
+	}
+	if stateHas(fs, idB) || countOp(fs, protocol.OpInfo) != 0 {
+		t.Fatalf("unseen player at 150.9 units entered: %v", opsOf(fs))
+	}
+}
+
+// TestInteriorCellBoundaryOffCycle pins the near-ring boundary: a new entrant
+// at 33.9 units is announced, the viewer is excluded from its own STATE, and
+// a player at 54.6 units stays out of the off-cycle snapshot.
+func TestInteriorCellBoundaryOffCycle(t *testing.T) {
+	h := newHarness(t)
+	a := h.addClient()
+	b := h.addClient()
+	c := h.addClient()
+	h.join(a)
+	h.join(b)
+	h.join(c)
+	sa, sb, sc := h.slot(a), h.slot(b), h.slot(c)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 9000, 9000
+	h.e.x[sc], h.e.y[sc] = 9000, 9000
+	idA, idB, idC := h.e.id[sa], h.e.id[sb], h.e.id[sc]
+
+	stepOffCycle(h, sa)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.x[sb], h.e.y[sb] = 1024, 1024 // 33.9 units: new near entrant
+	h.e.x[sc], h.e.y[sc] = 1049, 1024 // 54.6 units: outside the 50 near ring
+	tick := h.e.tick
+	fs := framesFor(h.step(), a.session)
+	if (tick+idA)%farEvery == 0 {
+		t.Fatal("expected an off-cycle tick")
+	}
+	if !infoBeforeState(fs, idB) || !stateHas(fs, idB) {
+		t.Fatalf("new near entrant without INFO before STATE: %v", opsOf(fs))
+	}
+	if stateHas(fs, idA) {
+		t.Fatal("viewer appeared in its own STATE")
+	}
+	if stateHas(fs, idC) {
+		t.Fatalf("player at 54.6 units appeared in the off-cycle STATE: %v", opsOf(fs))
+	}
+}
+
+// emoteExpireRules clears every emote once ctx.Tick reaches at, like game
+// emote expiry running in OnTick.
+type emoteExpireRules struct{ at uint32 }
+
+func (r *emoteExpireRules) OnPlayerJoin(TickContext, *PlayerExt) {}
+
+func (r *emoteExpireRules) OnUseReward(TickContext, *PlayerExt, uint16, uint64) {}
+
+func (r *emoteExpireRules) HandleExtension(TickContext, *PlayerExt, uint8, []byte) {}
+
+func (r *emoteExpireRules) OnTick(ctx TickContext) {
+	if ctx.Tick < r.at {
+		return
+	}
+	for i := range ctx.Players {
+		ctx.Players[i].Emote = 0
+	}
+}
+
+// TestEmoteExpiryClearsStateFlags checks the tick that expires an emote: the
+// nearby viewer's STATE must already carry the cleared flags, not the stale
+// record encoded before Rules.OnTick.
+func TestEmoteExpiryClearsStateFlags(t *testing.T) {
+	rules := &emoteExpireRules{}
+	h := newHarnessRules(t, rules)
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 1010, 1000
+	idB := h.e.id[sb]
+
+	h.e.emote[sb] = 3
+	h.e.flags[sb] = protocol.PackFlags(h.e.layer[sb], h.e.hat[sb], 3)
+	rules.at = h.e.tick + 1
+
+	// Before expiry the record carries the emote.
+	fs := framesFor(h.step(), a.session)
+	flags, ok := stateFlags(fs, idB)
+	if !ok {
+		t.Fatalf("no STATE for the emoting player: %v", opsOf(fs))
+	}
+	_, _, emote := protocol.UnpackFlags(flags)
+	if emote != 3 {
+		t.Fatalf("pre-expiry emote = %d, want 3", emote)
+	}
+
+	// On the expiry tick the same tick's STATE is already cleared.
+	tick := h.e.tick
+	fs = framesFor(h.step(), a.session)
+	if tick != rules.at {
+		t.Fatalf("expiry tick = %d, want %d", tick, rules.at)
+	}
+	flags, ok = stateFlags(fs, idB)
+	if !ok {
+		t.Fatalf("no STATE for the expiring player: %v", opsOf(fs))
+	}
+	_, _, emote = protocol.UnpackFlags(flags)
+	if emote != 0 {
+		t.Fatalf("expiry tick STATE emote = %d, want 0", emote)
 	}
 }
 

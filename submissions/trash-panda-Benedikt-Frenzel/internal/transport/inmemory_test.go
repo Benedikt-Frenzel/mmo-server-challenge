@@ -716,6 +716,53 @@ func TestMultiDatagramSnapshot(t *testing.T) {
 	}
 }
 
+// TestPackedStateCopiedWhole pins Finding #3: a STATE frame that already fits
+// one datagram is copied unchanged onto its own segment instead of being
+// resplit and re-encoded, even when an INFO frame shares the tick.
+func TestPackedStateCopiedWhole(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	var recs []byte
+	for i := 0; i < 105; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	state := protocol.AppendState(nil, 7, recs)
+	if len(state) > protocol.DGramMax-protocol.DataHdr {
+		t.Fatalf("STATE is %d bytes, want it to fit one datagram", len(state))
+	}
+	info := protocol.AppendInfo(nil, 99, "panda")
+	a.SendTickBatch(0, c.session, 7, info, state)
+	sent := takeOwned(a)
+	if len(sent) != 2 {
+		t.Fatalf("tick took %d datagrams, want 2 (INFO then whole STATE)", len(sent))
+	}
+
+	first := decodeData(t, sent[0])
+	if len(first.Rel) != 1 || len(first.Unrel) != 0 {
+		t.Fatalf("first datagram rel/unrel = %d/%d, want 1/0", len(first.Rel), len(first.Unrel))
+	}
+	f, n, err := protocol.DecodeFrame(first.Rel[0].Body)
+	if err != nil || n != len(first.Rel[0].Body) || f.Opcode != protocol.OpInfo {
+		t.Fatalf("first datagram body: op %#x n %d err %v, want INFO", f.Opcode, n, err)
+	}
+
+	second := decodeData(t, sent[1])
+	if len(second.Rel) != 0 || len(second.Unrel) != len(state) {
+		t.Fatalf("second datagram rel/unrel = %d/%d, want 0/%d", len(second.Rel), len(second.Unrel), len(state))
+	}
+	f, n, err = protocol.DecodeFrame(second.Unrel)
+	if err != nil || n != len(second.Unrel) {
+		t.Fatalf("second datagram frame: n %d of %d, err %v", n, len(second.Unrel), err)
+	}
+	if f.Opcode != protocol.OpState || len(f.Payload) != 6+105*protocol.StateRecordSize {
+		t.Fatalf("second datagram op %#x payload %d, want one 105-record STATE", f.Opcode, len(f.Payload))
+	}
+}
+
 func TestSnapshotSegmentCap(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)
