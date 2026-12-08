@@ -4,7 +4,6 @@ package transport
 
 import (
 	"errors"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,6 +69,7 @@ type LinuxUDPAdapter struct {
 	once    sync.Once
 	wg      sync.WaitGroup
 	workers []linuxWorker
+	pin     topology
 }
 
 // NewLinuxUDPAdapter builds an adapter with one send batch per fan-out worker.
@@ -77,7 +77,6 @@ func NewLinuxUDPAdapter(workers int) *LinuxUDPAdapter {
 	if workers < 1 {
 		workers = 1
 	}
-	pinOn.Store(true) // the production adapter opts into sibling pinning
 	a := &LinuxUDPAdapter{
 		fds:     make([]int, MaxPorts),
 		ports:   make([]int, MaxPorts),
@@ -88,6 +87,7 @@ func NewLinuxUDPAdapter(workers int) *LinuxUDPAdapter {
 	}
 	a.core = newCore(workers, MaxPorts, time.Now, a.send, a.emit)
 	a.core.flush = a.FlushWorker
+	a.pin = adapterTopology()
 	for w := range a.workers {
 		for s := range a.workers[w].batches {
 			b := &a.workers[w].batches[s]
@@ -429,11 +429,7 @@ func (a *LinuxUDPAdapter) SendWaitStats() (waits, nanos uint64) {
 // recvLoop reads one socket with recvmmsg until Close.
 func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 	defer a.wg.Done()
-	if PinningEnabled() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		PinRecvWorker(sock)
-	}
+	defer a.pinRecvWorker(sock)()
 
 	bufs := make([][]byte, recvBatch)
 	iovs := make([]unix.Iovec, recvBatch)

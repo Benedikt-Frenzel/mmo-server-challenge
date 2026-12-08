@@ -74,8 +74,9 @@ func (c Config) withDefaults() Config {
 		c.MaxPlayers = 65536
 	}
 	if c.Workers <= 0 {
-		// shortcut: NumCPU/2 assumes 2-way SMT; a non-SMT host gets one
-		// worker per core, which is also the right count there.
+		// shortcut: NumCPU/2 targets the scored 2-way-SMT c6in.2xlarge; on
+		// a multicore non-SMT host it halves the logical CPUs, so operators
+		// there should pass --workers.
 		c.Workers = max(1, runtime.NumCPU()/2)
 	}
 	c.Workers = min(c.Workers, transport.MaxPorts)

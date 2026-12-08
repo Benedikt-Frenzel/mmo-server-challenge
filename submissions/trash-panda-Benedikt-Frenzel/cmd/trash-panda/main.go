@@ -47,6 +47,8 @@ func parseConfig(args []string) (config, error) {
 	port := fs.Int("port", 7000, "base UDP port; the server binds port..port+15")
 	seed := fs.Uint64("seed", 42, "hotspot seed")
 	terrainPath := fs.String("terrain", "terrain.txt", "terrain map file")
+	// shortcut: NumCPU/2 targets the scored 2-way-SMT c6in.2xlarge; a
+	// multicore non-SMT host should pass --workers instead.
 	workers := fs.Int("workers", max(1, runtime.NumCPU()/2), "fan-out worker pool size")
 	maxPlayers := fs.Int("max-players", 65536, "preallocated player slots")
 	pprofAddr := fs.String("pprof", "", "pprof HTTP listen address (e.g. localhost:6060); empty disables it")
