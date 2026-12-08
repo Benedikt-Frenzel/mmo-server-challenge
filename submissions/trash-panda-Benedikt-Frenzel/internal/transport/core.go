@@ -25,8 +25,10 @@ const (
 	// seg and nseg are u8: 255 datagrams is the most a snapshot can name.
 	maxSegs = 255
 
-	// tickScratchCap is one worker's packed-tick scratch: 8 MiB, enough for a
-	// whole 13k-datagram tick, so it is reset only when the worker flushes.
+	// tickScratchCap is one worker's packed-tick scratch: 8 MiB holds ~6,000
+	// full 1,400-byte datagrams, so under target 12k+ load the early flush
+	// runs 1-2x per worker per tick (which is why FlushWorker must always
+	// precede resetScratch).
 	tickScratchCap = 8 << 20
 
 	// maxPackBytes bounds one session's packed tick (255 datagrams x 1,400 B =
@@ -805,10 +807,11 @@ func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), em
 		if op == protocol.OpState && deferState {
 			continue
 		}
-		// A STATE frame that fits a fresh datagram is copied whole; only an
-		// oversized one falls back to splitting and re-encoding its records.
-		splittable := op == protocol.OpState && len(f) > payloadMax &&
-			len(f) > stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0
+		// A STATE frame made of whole records is always splittable, so the
+		// first one fills the bytes reliable frames leave in the current
+		// segment instead of opening a near-empty datagram of its own.
+		splittable := op == protocol.OpState &&
+			len(f) >= stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0
 		recs := f[min(stateHdr, len(f)):]
 		need := len(f)
 		if splittable {
@@ -820,17 +823,6 @@ func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), em
 				free -= tickEndSize
 			}
 			if need > free {
-				// Near the segment cap a whole STATE frame may not fit in the
-				// current segment, and opening the final segment may leave no
-				// room for TICK_END. Split it across both rather than drop it.
-				if !splittable && op == protocol.OpState &&
-					len(f) > stateHdr && (len(f)-stateHdr)%protocol.StateRecordSize == 0 &&
-					(segs == maxSegs && free >= stateHdr+protocol.StateRecordSize ||
-						segs == maxSegs-1 && len(f) > payloadMax-tickEndSize) {
-					splittable = true
-					need = stateHdr + protocol.StateRecordSize
-					continue
-				}
 				if segs == maxSegs || need > payloadMax {
 					break
 				}

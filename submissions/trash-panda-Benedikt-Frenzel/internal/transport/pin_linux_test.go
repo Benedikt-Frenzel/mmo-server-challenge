@@ -109,6 +109,40 @@ func TestLoadTopologyAWSSiblings(t *testing.T) {
 	}
 }
 
+// TestLoadTopologySiblingOmitsSelf covers a cpu0 whose thread_siblings_list
+// names only its sibling: the pair is still detected from cpu4's list.
+func TestLoadTopologySiblingOmitsSelf(t *testing.T) {
+	root := t.TempDir()
+	writeTopology(t, root, "0-7", map[int]string{
+		0: "4", 4: "0,4",
+		1: "1,5", 5: "1,5",
+		2: "2,6", 6: "2,6",
+		3: "3,7", 7: "3,7",
+	})
+	got, ok := loadTopology(root, allCPUs(8))
+	if !ok {
+		t.Fatal("loadTopology rejected a sibling list that omits its own CPU")
+	}
+	if len(got.primary) != 4 || len(got.secondary) != 4 {
+		t.Fatalf("topology = %+v, want 4 primary and 4 secondary CPUs", got)
+	}
+	seen := make(map[int]int, 8)
+	for _, cpu := range got.primary {
+		seen[cpu]++
+	}
+	for _, cpu := range got.secondary {
+		seen[cpu]++
+	}
+	if len(seen) != 8 {
+		t.Fatalf("topology = %+v, want disjoint primary/secondary covering all 8 CPUs", got)
+	}
+	for cpu := 0; cpu < 8; cpu++ {
+		if seen[cpu] != 1 {
+			t.Fatalf("cpu %d appears %d times in %+v, want exactly once", cpu, seen[cpu], got)
+		}
+	}
+}
+
 func TestLoadTopologyRanges(t *testing.T) {
 	root := t.TempDir()
 	writeTopology(t, root, "0-1", map[int]string{0: "0-1", 1: "0-1"})

@@ -716,15 +716,19 @@ func TestMultiDatagramSnapshot(t *testing.T) {
 	}
 }
 
-// TestPackedStateCopiedWhole pins Finding #3: a STATE frame that already fits
-// one datagram is copied unchanged onto its own segment instead of being
-// resplit and re-encoded, even when an INFO frame shares the tick.
-func TestPackedStateCopiedWhole(t *testing.T) {
+// TestPackedStateFillsSegment pins the whole-record split rule with GSO
+// padding on: STATE is always splittable, so INFO + a 105-record STATE +
+// TICK_END packs into 2 datagrams — the first 103 records fill the bytes INFO
+// leaves in segment 0 instead of opening a near-empty padded datagram of their
+// own. A STATE-only tick still ships each fitting STATE frame unsplit in one
+// datagram.
+func TestPackedStateFillsSegment(t *testing.T) {
 	a := NewInMemoryAdapter(1)
 	c := newTestClient(a, addrA, 1)
 	c.hello(t)
 	c.connect(t)
 	a.DrainInbound(nil)
+	a.core.padSegs.Store(true)
 
 	var recs []byte
 	for i := 0; i < 105; i++ {
@@ -735,31 +739,70 @@ func TestPackedStateCopiedWhole(t *testing.T) {
 		t.Fatalf("STATE is %d bytes, want it to fit one datagram", len(state))
 	}
 	info := protocol.AppendInfo(nil, 99, "panda")
-	a.SendTickBatch(0, c.session, 7, info, state)
+	tickEnd := protocol.AppendTickEnd(nil, 7, 0, 0, 0, 0, 0)
+
+	unrel := append(append([]byte(nil), state...), tickEnd...)
+	a.SendTickBatch(0, c.session, 7, info, unrel)
 	sent := takeOwned(a)
 	if len(sent) != 2 {
-		t.Fatalf("tick took %d datagrams, want 2 (INFO then whole STATE)", len(sent))
+		t.Fatalf("tick took %d datagrams, want 2 (INFO+103 records, then 2 records+TICK_END)", len(sent))
 	}
 
 	first := decodeData(t, sent[0])
-	if len(first.Rel) != 1 || len(first.Unrel) != 0 {
-		t.Fatalf("first datagram rel/unrel = %d/%d, want 1/0", len(first.Rel), len(first.Unrel))
+	if len(first.Rel) != 1 {
+		t.Fatalf("first datagram rel = %d, want 1 (INFO)", len(first.Rel))
 	}
 	f, n, err := protocol.DecodeFrame(first.Rel[0].Body)
 	if err != nil || n != len(first.Rel[0].Body) || f.Opcode != protocol.OpInfo {
-		t.Fatalf("first datagram body: op %#x n %d err %v, want INFO", f.Opcode, n, err)
+		t.Fatalf("first datagram rel body: op %#x n %d err %v, want INFO", f.Opcode, n, err)
+	}
+	f, n, err = protocol.DecodeFrame(first.Unrel)
+	if err != nil || n != len(first.Unrel) || f.Opcode != protocol.OpState {
+		t.Fatalf("first datagram unrel: op %#x n %d of %d err %v, want one STATE", f.Opcode, n, len(first.Unrel), err)
+	}
+	if got := len(f.Payload[6:]) / protocol.StateRecordSize; got != 103 {
+		t.Fatalf("first datagram STATE records = %d, want 103", got)
 	}
 
 	second := decodeData(t, sent[1])
-	if len(second.Rel) != 0 || len(second.Unrel) != len(state) {
-		t.Fatalf("second datagram rel/unrel = %d/%d, want 0/%d", len(second.Rel), len(second.Unrel), len(state))
+	if len(second.Rel) != 0 {
+		t.Fatalf("second datagram rel = %d, want 0", len(second.Rel))
 	}
 	f, n, err = protocol.DecodeFrame(second.Unrel)
-	if err != nil || n != len(second.Unrel) {
-		t.Fatalf("second datagram frame: n %d of %d, err %v", n, len(second.Unrel), err)
+	if err != nil || f.Opcode != protocol.OpState {
+		t.Fatalf("second datagram frame: op %#x err %v, want STATE", f.Opcode, err)
 	}
-	if f.Opcode != protocol.OpState || len(f.Payload) != 6+105*protocol.StateRecordSize {
-		t.Fatalf("second datagram op %#x payload %d, want one 105-record STATE", f.Opcode, len(f.Payload))
+	if got := len(f.Payload[6:]) / protocol.StateRecordSize; got != 2 {
+		t.Fatalf("second datagram STATE records = %d, want 2", got)
+	}
+	tail := second.Unrel[n:]
+	f, n, err = protocol.DecodeFrame(tail)
+	if err != nil || n != len(tail) || f.Opcode != protocol.OpTickEnd {
+		t.Fatalf("second datagram tail: op %#x err %v, want TICK_END last", f.Opcode, err)
+	}
+
+	// Without reliable frames a fitting STATE frame stays whole: two 105-record
+	// STATE frames take one datagram each and TICK_END closes the third.
+	two := append(append(append([]byte(nil), state...), state...), tickEnd...)
+	a.SendTickBatch(0, c.session, 8, nil, two)
+	sent = takeOwned(a)
+	if len(sent) != 3 {
+		t.Fatalf("STATE-only tick took %d datagrams, want 3 (STATE, STATE, TICK_END)", len(sent))
+	}
+	for i, dg := range sent[:2] {
+		data := decodeData(t, dg)
+		f, n, err := protocol.DecodeFrame(data.Unrel)
+		if err != nil || n != len(data.Unrel) || f.Opcode != protocol.OpState {
+			t.Fatalf("datagram %d: op %#x n %d of %d err %v, want one whole STATE", i, f.Opcode, n, len(data.Unrel), err)
+		}
+		if got := len(f.Payload[6:]) / protocol.StateRecordSize; got != 105 {
+			t.Fatalf("datagram %d STATE records = %d, want 105 (unsplit)", i, got)
+		}
+	}
+	last := decodeData(t, sent[2])
+	f, n, err = protocol.DecodeFrame(last.Unrel)
+	if err != nil || n != len(last.Unrel) || f.Opcode != protocol.OpTickEnd {
+		t.Fatalf("last datagram: op %#x err %v, want TICK_END alone", f.Opcode, err)
 	}
 }
 

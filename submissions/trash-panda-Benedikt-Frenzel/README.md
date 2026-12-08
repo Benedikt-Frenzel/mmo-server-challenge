@@ -56,8 +56,10 @@ testable on its own (the transport even has an in-memory adapter).
 ## Why it's fast
 
 - **Zero allocations in the tick loop.** Players live in preallocated
-  struct-of-arrays slices; scratch buffers for visible IDs, `STATE`, `LEAVE` and
-  `INFO` are per worker and reused forever. `BenchmarkEngineTick` reports
+  struct-of-arrays slices; scratch buffers for visible IDs, `LEAVE` and
+  `INFO` are per worker and reused forever, while each player's 13-byte `STATE`
+  record is prebuilt once per tick in grid order (the grid's `rec` array) and
+  gathered straight into the zero-copy `sendmmsg` scratch. `BenchmarkEngineTick` reports
   `0 allocs/op`, asserted by `TestGameWiredTickDoesNotAllocate`, and workers diff
   visible sets through a generation-stamped slot array instead of allocating maps.
 - **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded

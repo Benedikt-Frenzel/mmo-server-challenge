@@ -14,6 +14,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -326,11 +327,8 @@ func AppendStateGrid(dst []byte, tick uint32, records []byte, idx []uint32) []by
 	dst = appendU16(dst, uint16(len(idx)))
 	start := len(dst)
 	need := len(idx) * StateRecordSize
-	if cap(dst)-len(dst) < need {
-		dst = append(dst, make([]byte, need)...)
-	} else {
-		dst = dst[:len(dst)+need]
-	}
+	dst = slices.Grow(dst, need)
+	dst = dst[:len(dst)+need]
 	p := start
 	if len(idx) == 0 {
 		return end(dst, at)
