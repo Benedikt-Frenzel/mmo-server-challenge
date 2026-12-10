@@ -1,0 +1,341 @@
+//go:build linux
+
+package transport
+
+// Minimal pure-Go io_uring TX ring: one per fan-out worker, so one
+// io_uring_enter submits a worker's messages for all 16 sockets. The kernel
+// ABI below is fixed by include/uapi/linux/io_uring.h: SQEs are 64 bytes, CQEs
+// are 16 bytes, and every ring offset comes back from io_uring_setup, so the
+// same code works on amd64 and arm64 without cgo.
+
+import (
+	"runtime"
+	"sync/atomic"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	// One worker submits at most this many messages per enter; a full
+	// FlushWorker is therefore split into a few chunks.
+	txRingEntries = 512
+
+	// uapi/linux/io_uring.h.
+	ioringOffSqRing      = 0
+	ioringOffCqRing      = 0x8000000
+	ioringOffSqes        = 0x10000000
+	ioringEnterGetEvents = 1
+	ioringOpSendmsg      = 9
+	ioringFeatSingleMmap = 1 << 0
+)
+
+// Kernel ABI structs, reproduced field for field (the compile-time assertions
+// below fail the build if padding ever makes them disagree with the kernel).
+type ioSqringOffsets struct {
+	Head, Tail, RingMask, RingEntries uint32
+	Flags, Dropped, Array, Resv1      uint32
+	Resv2                             uint64
+}
+
+type ioCqringOffsets struct {
+	Head, Tail, RingMask, RingEntries uint32
+	Overflow, Cqes, Flags, Resv1      uint32
+	Resv2                             uint64
+}
+
+type ioUringParams struct {
+	SqEntries, CqEntries, Flags uint32
+	SqThreadCpu, SqThreadIdle   uint32
+	Features, WqFd              uint32
+	Resv                        [3]uint32
+	SqOff                       ioSqringOffsets
+	CqOff                       ioCqringOffsets
+}
+
+type ioUringSqe struct {
+	Opcode      uint8
+	Flags       uint8
+	Ioprio      uint16
+	Fd          int32
+	Off         uint64
+	Addr        uint64
+	Len         uint32
+	MsgFlags    uint32 // union: msg_flags for SENDMSG
+	UserData    uint64
+	BufIndex    uint16
+	Personality uint16
+	SpliceFdIn  int32
+	Addr3       uint64
+	_           uint64
+}
+
+type ioUringCqe struct {
+	UserData uint64
+	Res      int32
+	Flags    uint32
+}
+
+var (
+	_ [64]byte  = [unsafe.Sizeof(ioUringSqe{})]byte{}
+	_ [16]byte  = [unsafe.Sizeof(ioUringCqe{})]byte{}
+	_ [120]byte = [unsafe.Sizeof(ioUringParams{})]byte{}
+)
+
+// txRing is one worker's submission and completion queues. The kernel owns the
+// head/tail pointers inside the mmapped pages; Go only touches them with
+// atomics.
+type txRing struct {
+	fd      int
+	entries uint32 // SQ entries the kernel accepted (power of two)
+
+	ringMem []byte // SQ ring, or both rings when SINGLE_MMAP is supported
+	cqMem   []byte // CQ ring only when it needs its own mmap
+	sqeMem  []byte // SQE array
+
+	sqHead, sqTail *uint32
+	sqMask         uint32
+	sqArray        []uint32
+	sqes           []ioUringSqe
+
+	cqHead, cqTail *uint32
+	cqMask         uint32
+	cqes           []ioUringCqe
+}
+
+func newTxRing(entries uint32) (*txRing, error) {
+	if entries < 2 {
+		entries = 2
+	}
+	var p ioUringParams
+	fd, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP,
+		uintptr(entries), uintptr(unsafe.Pointer(&p)), 0)
+	if errno != 0 {
+		return nil, errno
+	}
+	r := &txRing{fd: int(fd), entries: p.SqEntries}
+
+	sqSize := int(p.SqOff.Array) + int(p.SqEntries)*4
+	cqSize := int(p.CqOff.Cqes) + int(p.CqEntries)*16
+	ringSize := sqSize
+	single := p.Features&ioringFeatSingleMmap != 0
+	if single {
+		ringSize = max(sqSize, cqSize)
+	}
+
+	prot := unix.PROT_READ | unix.PROT_WRITE
+	flags := unix.MAP_SHARED | unix.MAP_POPULATE
+	var err error
+	if r.ringMem, err = unix.Mmap(int(fd), ioringOffSqRing, ringSize, prot, flags); err != nil {
+		r.close()
+		return nil, err
+	}
+	cqBase := unsafe.Pointer(&r.ringMem[0])
+	if !single {
+		if r.cqMem, err = unix.Mmap(int(fd), ioringOffCqRing, cqSize, prot, flags); err != nil {
+			r.close()
+			return nil, err
+		}
+		cqBase = unsafe.Pointer(&r.cqMem[0])
+	}
+	if r.sqeMem, err = unix.Mmap(int(fd), ioringOffSqes, int(p.SqEntries)*64, prot, flags); err != nil {
+		r.close()
+		return nil, err
+	}
+
+	sqBase := unsafe.Pointer(&r.ringMem[0])
+	r.sqHead = (*uint32)(unsafe.Add(sqBase, p.SqOff.Head))
+	r.sqTail = (*uint32)(unsafe.Add(sqBase, p.SqOff.Tail))
+	r.sqMask = *(*uint32)(unsafe.Add(sqBase, p.SqOff.RingMask))
+	r.sqArray = unsafe.Slice((*uint32)(unsafe.Add(sqBase, p.SqOff.Array)), p.SqEntries)
+	r.sqes = unsafe.Slice((*ioUringSqe)(unsafe.Pointer(&r.sqeMem[0])), p.SqEntries)
+
+	r.cqHead = (*uint32)(unsafe.Add(cqBase, p.CqOff.Head))
+	r.cqTail = (*uint32)(unsafe.Add(cqBase, p.CqOff.Tail))
+	r.cqMask = *(*uint32)(unsafe.Add(cqBase, p.CqOff.RingMask))
+	r.cqes = unsafe.Slice((*ioUringCqe)(unsafe.Add(cqBase, p.CqOff.Cqes)), p.CqEntries)
+	return r, nil
+}
+
+// close unmaps the rings and closes the ring fd. Call it only once no flush
+// can still be in flight: the engine stops its fan-out workers before Close.
+func (r *txRing) close() {
+	if r.sqeMem != nil {
+		_ = unix.Munmap(r.sqeMem)
+		r.sqeMem = nil
+	}
+	if r.cqMem != nil {
+		_ = unix.Munmap(r.cqMem)
+		r.cqMem = nil
+	}
+	if r.ringMem != nil {
+		_ = unix.Munmap(r.ringMem)
+		r.ringMem = nil
+	}
+	if r.fd >= 0 {
+		_ = unix.Close(r.fd)
+		r.fd = -1
+	}
+}
+
+// push appends one IORING_OP_SENDMSG SQE. The kernel consumes SQEs through the
+// SQ array, which stores the SQE index; the tail store-release makes the entry
+// visible before io_uring_enter.
+func (r *txRing) push(fd int32, msg *unix.Msghdr, userData uint64) {
+	tail := atomic.LoadUint32(r.sqTail)
+	idx := tail & r.sqMask
+	r.sqes[idx] = ioUringSqe{
+		Opcode:   ioringOpSendmsg,
+		Fd:       fd,
+		Addr:     uint64(uintptr(unsafe.Pointer(msg))),
+		MsgFlags: uint32(unix.MSG_DONTWAIT),
+		UserData: userData,
+	}
+	r.sqArray[idx] = idx
+	atomic.StoreUint32(r.sqTail, tail+1)
+}
+
+// ringEnter submits the queued SQEs and waits until `want` completions have
+// been handed to handleCQE. It retries on EINTR, which is the only error a
+// valid ring returns here.
+func (a *LinuxUDPAdapter) ringEnter(w int, want uint32) {
+	r := a.workers[w].ring
+	for reaped := uint32(0); reaped < want; {
+		submit := atomic.LoadUint32(r.sqTail) - atomic.LoadUint32(r.sqHead)
+		_, _, errno := unix.Syscall6(unix.SYS_IO_URING_ENTER,
+			uintptr(r.fd), uintptr(submit), uintptr(want-reaped),
+			uintptr(ioringEnterGetEvents), 0, 0)
+		switch errno {
+		case 0, unix.EINTR:
+		default:
+			// A live ring cannot fail with the arguments above; do not spin
+			// on a dead fd.
+			return
+		}
+		head := atomic.LoadUint32(r.cqHead)
+		tail := atomic.LoadUint32(r.cqTail)
+		for head != tail {
+			a.handleCQE(w, &r.cqes[head&r.cqMask])
+			head++
+			reaped++
+		}
+		atomic.StoreUint32(r.cqHead, head)
+	}
+}
+
+// handleCQE applies the exact sendMsgs/flushBatch outcome rules to one
+// completed SENDMSG. user_data is (socket index << 32) | message index.
+func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
+	sock := int(cqe.UserData >> 32)
+	i := int(cqe.UserData & 0xffffffff)
+	if w < 0 || w >= len(a.workers) || sock < 0 || sock >= MaxPorts {
+		return
+	}
+	b := &a.workers[w].batches[sock]
+	if i < 0 || i >= b.n {
+		return
+	}
+	if cqe.Res >= 0 {
+		return
+	}
+	fd := a.fds[sock]
+	errno := unix.Errno(-cqe.Res)
+
+	// The kernel refused UDP_SEGMENT: turn GSO off for every later tick and
+	// resend this train as plain datagrams so no datagram is lost.
+	if b.gso && (errno == unix.EIO || errno == unix.EINVAL || errno == unix.ENOPROTOOPT) {
+		a.gso.Store(false)
+		a.core.padSegs.Store(false)
+		if a.sendPlain(fd, b, i, i+1) < 1 {
+			b.dropped.Add(uint64(b.segs[i]))
+		}
+		return
+	}
+
+	// Backpressure: wait for POLLOUT and retry just this message through the
+	// shared sendmmsg path, which counts waits, hard errors and short sends.
+	if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+		sent, err := a.sendMsgs(fd, b, b.msgs[i:i+1])
+		if sent < 1 && b.gso && b.gsoRejection(err) {
+			a.gso.Store(false)
+			a.core.padSegs.Store(false)
+			sent = a.sendPlain(fd, b, i, i+1)
+		}
+		if sent < 1 {
+			b.dropped.Add(uint64(b.segs[i]))
+		}
+		return
+	}
+
+	b.errs.Add(1)
+	b.dropped.Add(uint64(b.segs[i]))
+}
+
+// ringSubmitAll flushes one worker's queued batches through its ring in
+// chunks no larger than the ring. Batches stay queued until every chunk has
+// completed, so the scratch and msghdrs outlive all sends.
+func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
+	ws := &a.workers[w]
+	r := ws.ring
+	s, i := 0, 0
+	for {
+		for s < MaxPorts && i >= ws.batches[s].n {
+			s++
+			i = 0
+		}
+		if s == MaxPorts {
+			return
+		}
+		var queued uint32
+		for s < MaxPorts && queued < r.entries {
+			b := &ws.batches[s]
+			for i < b.n && queued < r.entries {
+				r.push(int32(a.fds[s]), &b.msgs[i].Hdr, uint64(s)<<32|uint64(i))
+				i++
+				queued++
+			}
+			if i == b.n {
+				s++
+				i = 0
+			}
+		}
+		a.ringEnter(w, queued)
+		// The kernel read Go msghdrs and scratch iovecs until the last SQE
+		// completed; keep the adapter, and with it those slices, alive.
+		runtime.KeepAlive(a)
+	}
+}
+
+// ringSubmit flushes one socket's batch through the ring. It is the mid-tick
+// path: the rest of the worker's scratch must stay untouched until
+// FlushWorker, so only this batch is queued and reset.
+func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
+	b := &a.workers[w].batches[sock]
+	for i := 0; i < b.n; i++ {
+		a.workers[w].ring.push(int32(a.fds[sock]), &b.msgs[i].Hdr, uint64(sock)<<32|uint64(i))
+	}
+	if b.n > 0 {
+		a.ringEnter(w, uint32(b.n))
+		runtime.KeepAlive(a)
+	}
+	b.reset()
+}
+
+// initRings gives each worker a ring. A failed setup (ENOSYS, EPERM, ENOMEM,
+// io_uring_disabled) leaves that worker on the sendmmsg path silently.
+func (a *LinuxUDPAdapter) initRings() {
+	for w := range a.workers {
+		if r, err := newTxRing(txRingEntries); err == nil {
+			a.workers[w].ring = r
+		}
+	}
+}
+
+func (a *LinuxUDPAdapter) closeRings() {
+	for w := range a.workers {
+		if r := a.workers[w].ring; r != nil {
+			r.close()
+			a.workers[w].ring = nil
+		}
+	}
+}

@@ -784,9 +784,10 @@ func TestLinuxConcurrentSendAndTick(t *testing.T) {
 		sids[i] = handshakeLinux(t, conn)
 	}
 
-	// Full-size reliable messages make one snapshot with one datagram each,
-	// so each worker's batch crosses the sendBatchCap auto-flush threshold.
-	const relMsgs = sendBatchCap + 8
+	// Full-size reliable messages make one snapshot with one datagram each.
+	// Keep the tick far under both the 255-segment wire limit and the default
+	// loopback receive buffer: every client reads only after all senders stop.
+	const relMsgs = 64
 	big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
 	rel := make([]byte, 0, relMsgs*len(big))
 	for i := 0; i < relMsgs; i++ {

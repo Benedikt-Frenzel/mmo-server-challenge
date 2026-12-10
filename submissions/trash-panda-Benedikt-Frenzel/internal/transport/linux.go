@@ -16,7 +16,7 @@ import (
 
 const (
 	recvBatch    = 64
-	sendBatchCap = 64
+	sendBatchCap = 256
 	sockBuf      = 32 << 20
 	pollMillis   = 25
 
@@ -53,6 +53,9 @@ type txBatch struct {
 
 type linuxWorker struct {
 	batches [MaxPorts]txBatch
+	// ring is nil when io_uring is unavailable or disabled for tests; the
+	// worker then uses sendmmsg exactly as before.
+	ring *txRing
 }
 
 var _ Transport = (*LinuxUDPAdapter)(nil)
@@ -145,6 +148,7 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 		a.fds[i] = fd
 		a.ports[i] = sa.(*unix.SockaddrInet4).Port
 	}
+	a.initRings()
 	// Multi-datagram ticks go out as one UDP_SEGMENT message; the first
 	// rejection turns this off and the batches fall back to plain datagrams.
 	a.core.padSegs.Store(true)
@@ -167,6 +171,9 @@ func (a *LinuxUDPAdapter) Close() error {
 		// Let the receive loops notice the flag and exit before the fds are
 		// closed, so a recycled fd number can never be polled by mistake.
 		a.wg.Wait()
+		// The engine stops its fan-out workers before closing the transport,
+		// so no flush can still be using a ring here.
+		a.closeRings()
 		for _, fd := range a.fds {
 			if fd >= 0 {
 				unix.Close(fd)
@@ -268,8 +275,15 @@ func (a *LinuxUDPAdapter) FlushWorker(w int) {
 	if w < 0 || w >= len(a.workers) {
 		return
 	}
-	for s := 0; s < MaxPorts; s++ {
-		a.flushBatch(w, s)
+	if a.workers[w].ring == nil {
+		for s := 0; s < MaxPorts; s++ {
+			a.flushBatch(w, s)
+		}
+	} else {
+		a.ringSubmitAll(w)
+		for s := 0; s < MaxPorts; s++ {
+			a.workers[w].batches[s].reset()
+		}
 	}
 	// Every iovec of this worker has been sent: the scratch is reusable.
 	a.resetScratch(w)
@@ -292,6 +306,10 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 	if b.n == 0 {
 		return
 	}
+	if a.workers[w].ring != nil {
+		a.ringSubmit(w, sock)
+		return
+	}
 	fd := a.fds[sock]
 	done, err := a.sendMsgs(fd, b, b.msgs[:b.n])
 	var drop uint64
@@ -304,7 +322,7 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 		a.core.padSegs.Store(false)
 		left := b.segments(done, b.n)
 		b.gso = false
-		if sent := a.sendPlain(fd, b, done); sent < left {
+		if sent := a.sendPlain(fd, b, done, b.n); sent < left {
 			drop += uint64(left - sent)
 		}
 		done = b.n
@@ -364,14 +382,14 @@ func (a *LinuxUDPAdapter) sendMsgs(fd int, b *txBatch, msgs []unix.Mmsghdr) (int
 	return done, nil
 }
 
-// sendPlain resends messages [from,n) one datagram at a time, reading the same
+// sendPlain resends messages [from,to) one datagram at a time, reading the same
 // scratch the batch iovecs point into. It is only reached when the kernel
 // rejects UDP_SEGMENT, and returns how many datagrams the kernel took.
-func (a *LinuxUDPAdapter) sendPlain(fd int, b *txBatch, from int) int {
-	iovs := make([]unix.Iovec, 0, b.segments(from, b.n))
+func (a *LinuxUDPAdapter) sendPlain(fd int, b *txBatch, from, to int) int {
+	iovs := make([]unix.Iovec, 0, b.segments(from, to))
 	names := make([]*byte, 0, cap(iovs))
 	namelens := make([]uint32, 0, cap(iovs))
-	for i := from; i < b.n; i++ {
+	for i := from; i < to; i++ {
 		base := b.iovs[i].Base
 		l := int(b.iovs[i].Len)
 		for q := 0; q < l; q += protocol.DGramMax {
