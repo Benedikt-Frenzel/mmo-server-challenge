@@ -161,6 +161,17 @@ Measured with a dedicated `c6in.2xlarge` server (8 vCPU, 16 GiB RAM, 12.5 Gbps N
 | M5 (`f3d43b9`, `w=8` half-pin) | 5-min Hold (`300s`) | 13,000 | FAIL (p99 only) | 8 / 27 / 273 ms | 100.000% (69.7M) | 52.5 KB/player/s |
 | M5 (`f3d43b9`, `w=8` unpinned) | 5-min Hold (`300s`) | 13,000 | FAIL (p99 only) | 7 / **25** / **232 ms** | 100.000% (68.5M) | 51.6 KB/player/s |
 | **M5 (`w=8` unpinned)** | **5-min Hold (`300s`)** | **12,500** | **PASS** | **7 / 20 / 27 ms** | **100.000%** (64.8M) | **49.1 KB/player/s** |
+| **M6 (`382951c`, `io_uring=8/8`)** | **Ramp (`12k +2k/60s`)** | **14,000** | **PASS** | **8 / 15 / 18 ms** | **100.000%** (7.14M) | **47.8 KB/player/s** |
+| **M6 (`382951c`, `io_uring=8/8`)** | **5-min Hold (`300s`)** | **13,000** | **PASS** | **6 / 17 / 24 ms** | **100.000%** (65.29M) | **48.6 KB/player/s** |
+| M6 (`382951c`, `io_uring=8/8`) | 5-min Hold (`300s`) | 13,500 | FAIL (p99 only) | 6 / **22** / **105 ms** | 100.000% (70.69M) | 52.6 KB/player/s |
+
+### M6 Improvements Verified on `c6in.2xlarge` (`933eb15` → `382951c`)
+
+1. **Pure-Go `io_uring` multi-socket UDP TX + `sendBatchCap` 64 → 256 (`#19`):** One 512-entry `IORING_OP_SENDMSG` ring per fan-out worker (`io_uring=8/8` verified on Linux `7.0.0-1021-aws`) flushes all 16 UDP sockets per `FlushWorker` in a single `io_uring_enter` (chunked at ring capacity) directly from zero-copy worker scratch + `UDP_SEGMENT` GSO trains, keeping retry/rewind, GSO `sendPlain` fallback, `EAGAIN` `POLLOUT` handling, and silent `sendmmsg` fallback.
+2. **Kernel & NIC TX fast-path in `setup.sh` (`#18`):** Applied idempotent raw-table `iptables -t raw ... CT --notrack` on UDP `7000:7015` (only when netfilter is loaded), `kernel.io_uring_disabled=0`, 32 MiB socket buffer caps, `ens5` hardware max rings (`RX 8192 / TX 1024`), and `mq` root qdisc across all 8 TX queues.
+3. **Tightened AOI hysteresis `aoiKeep` 155.0 → 151.0 (`#20`):** Aged out parked `151..155` far-ring pairs on the next 4-tick cycle, cutting 13,000-player 5-min hold tie-break bandwidth by **5.7%** (`51.6 → 48.6 KB/player/s`, `213.97 → 201.78 GB` / `212.61M → 204.41M` datagrams) with 100.000% visibility.
+4. **Dropped `#21` (terrain canals) after 84-seed review:** Cross-seed evaluation showed zero worst-period density reduction, `line_clear` bridge clumping, and Rule-6 hotspot-chase failures (`chase_near < 50%`) on seeds `44` and `79`.
+5. **13,000 & 13,500-player 5-min hold counters (`382951c`):** At `13,000`, peak 5s avg server tick dropped from `51.81 ms` (M5) to **`46.38 ms`** and client `p99` dropped nearly 10× (`232 → 24 ms`): `78,023,704` ticks, `0` missed ticks, `0` drops, `0` protocol violations, `0` UDP gaps/partials, `65,290,883` visibility checks (`100.000%`), `114,259,736` position checks (`0` wrong), `558,712` `USE` rolls (odds PASS), `671/671` locked-layer probes (`REJECT 17`), `201.78 GB` / `204.41M` datagrams (**5.38 Gbps / 681k dgrams/s**), `0` server TX drops/errs/waits. At `13,500`, peak 5s avg hit `50.60 ms` (`226.32 GB` / `223.41M` datagrams, **6.04 Gbps / 745k dgrams/s**), missing the 100 ms `p99` gate by 5 ms (`p50 6 / p95 22 / p99 105 ms`, 100.000% visibility over `70.69M` checks). In the official ramp, `14,000` improved to `p50 8 / p95 15 / p99 18 ms` and the `16,000` step held `p50 7 / p95 73 / p99 115 ms` with `0%` missed ticks (vs M5's `p50 1016 / p99 1980 ms`, 2.22% missed).
 
 ### M5 Improvements & Empirical A/B on `c6in.2xlarge` (`07a36ab` → M5)
 
