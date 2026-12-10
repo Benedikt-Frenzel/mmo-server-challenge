@@ -60,8 +60,9 @@ type linuxWorker struct {
 
 var _ Transport = (*LinuxUDPAdapter)(nil)
 
-// LinuxUDPAdapter is the production transport: 16 non-blocking UDP sockets
-// read with recvmmsg and written with batched sendmmsg.
+// LinuxUDPAdapter is the production transport: 16 UDP sockets read with one
+// blocking recvmmsg(MSG_WAITFORONE) per batch and written with batched
+// sendmmsg (or io_uring).
 type LinuxUDPAdapter struct {
 	*core
 	fds     []int
@@ -125,7 +126,9 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 		return errors.New("transport: already started")
 	}
 	for i := 0; i < MaxPorts; i++ {
-		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+		// Blocking on purpose: recvmmsg(MSG_WAITFORONE) blocks until at least
+		// one datagram arrives, so no ppoll is needed before the receive.
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
 		if err != nil {
 			a.closeSockets()
 			return err
@@ -133,6 +136,8 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 		// Best effort: the kernel caps these at rmem_max/wmem_max anyway.
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, sockBuf)
 		_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, sockBuf)
+		// Bound the blocking receive so an idle recvLoop still notices Close.
+		_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Usec: pollMillis * 1000})
 		// Don't-fragment: datagrams are small enough, and the kernel then skips
 		// hashed IP-id generation for every one.
 		_ = unix.SetsockoptInt(fd, unix.IPPROTO_IP, unix.IP_MTU_DISCOVER, unix.IP_PMTUDISC_DO)
@@ -516,7 +521,10 @@ func (a *LinuxUDPAdapter) SendMode() string {
 	return "sendmmsg"
 }
 
-// recvLoop reads one socket with recvmmsg until Close.
+// recvLoop reads one socket with one blocking recvmmsg(MSG_WAITFORONE) per
+// batch until Close. The call blocks until at least one datagram is ready,
+// then returns every datagram already queued (up to recvBatch) in that same
+// syscall; SO_RCVTIMEO bounds the wait so an idle loop still notices Close.
 func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 	defer a.wg.Done()
 
@@ -530,48 +538,33 @@ func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 		msgs[i].Hdr.Iov = &iovs[i]
 		msgs[i].Hdr.Iovlen = 1
 	}
-	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 
 	for !a.closed.Load() {
-		pfd[0].Revents = 0
-		if _, err := unix.Poll(pfd, pollMillis); err != nil && err != unix.EINTR {
+		for i := range msgs {
+			msgs[i].Hdr.Name = (*byte)(unsafe.Pointer(&names[i]))
+			msgs[i].Hdr.Namelen = uint32(unix.SizeofSockaddrInet4)
+			msgs[i].Len = 0
+		}
+		n, err := recvmmsg(fd, msgs, unix.MSG_WAITFORONE)
+		if err == unix.EAGAIN || err == unix.EWOULDBLOCK || err == unix.EINTR {
+			continue // timeout or signal: re-check closed and block again
+		}
+		if err != nil {
+			// e.g. an ICMP unreachable reported on a later receive: keep the
+			// port alive instead of killing its goroutine.
 			if a.closed.Load() {
 				return
 			}
 			continue
 		}
-		if pfd[0].Revents&unix.POLLIN == 0 {
-			continue
+		if a.closed.Load() {
+			return
 		}
-		for {
-			// A busy socket always has another batch ready; without this a
-			// shutdown would wait for the flood to stop.
-			if a.closed.Load() {
-				return
+		for i := 0; i < n; i++ {
+			if msgs[i].Hdr.Flags&unix.MSG_TRUNC != 0 {
+				continue // larger than DGramMax: the prefix is not a valid frame
 			}
-			for i := range msgs {
-				msgs[i].Hdr.Name = (*byte)(unsafe.Pointer(&names[i]))
-				msgs[i].Hdr.Namelen = uint32(unix.SizeofSockaddrInet4)
-				msgs[i].Len = 0
-			}
-			n, err := recvmmsg(fd, msgs, unix.MSG_DONTWAIT)
-			if err == unix.EAGAIN || err == unix.EINTR {
-				break
-			}
-			if err != nil {
-				// e.g. an ICMP unreachable reported on a later receive: keep
-				// the port alive instead of killing its goroutine.
-				if a.closed.Load() {
-					return
-				}
-				break
-			}
-			for i := 0; i < n; i++ {
-				if msgs[i].Hdr.Flags&unix.MSG_TRUNC != 0 {
-					continue // larger than DGramMax: the prefix is not a valid frame
-				}
-				a.onDatagram(sock, rawAddr(&names[i]), bufs[i][:msgs[i].Len])
-			}
+			a.onDatagram(sock, rawAddr(&names[i]), bufs[i][:msgs[i].Len])
 		}
 	}
 }
@@ -591,10 +584,11 @@ func recvmmsg(fd int, msgs []unix.Mmsghdr, flags int) (int, error) {
 	return int(r), nil
 }
 
-// sendmmsg is the x/sys wrapper the package does not provide.
+// sendmmsg is the x/sys wrapper the package does not provide. The sockets are
+// blocking for recvmmsg, so TX must stay non-blocking explicitly.
 func sendmmsg(fd int, msgs []unix.Mmsghdr) (int, error) {
 	r, _, errno := unix.Syscall6(unix.SYS_SENDMMSG, uintptr(fd),
-		uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)), 0, 0, 0)
+		uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)), uintptr(unix.MSG_DONTWAIT), 0, 0)
 	if errno != 0 {
 		return int(r), errno
 	}

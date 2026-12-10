@@ -1144,3 +1144,119 @@ func TestInboundRateLimits(t *testing.T) {
 		}
 	})
 }
+
+// checkShardList asserts that the shard's dense session list and its map agree.
+func checkShardList(t *testing.T, sh *shard) {
+	t.Helper()
+	sh.mu.RLock()
+	defer sh.mu.RUnlock()
+	if len(sh.list) != len(sh.sessions) {
+		t.Fatalf("dense list has %d sessions, map has %d", len(sh.list), len(sh.sessions))
+	}
+	for i, s := range sh.list {
+		if s == nil || s.listIdx != i || sh.sessions[s.id] != s {
+			t.Fatalf("dense list slot %d is inconsistent", i)
+		}
+	}
+}
+
+// TestLazyRateLimitReset checks that the rate window rolls over at tick() and
+// that the counter still trips inside a single window.
+func TestLazyRateLimitReset(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	t0 := time.Unix(1_000_000, 0)
+	a.Tick(t0)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	a.DrainInbound(nil)
+
+	frame := protocol.AppendEmote(nil, 1)
+	for i := 0; i < maxMsgsPerTick; i++ {
+		c.send(t, frame)
+	}
+	if evs := a.DrainInbound(nil); hasEvent(evs, EventDisconnect) {
+		t.Fatalf("exactly %d frames disconnected", maxMsgsPerTick)
+	}
+
+	// A tick starts a new window: the full cap fits again.
+	a.Tick(t0.Add(time.Millisecond))
+	for i := 0; i < maxMsgsPerTick; i++ {
+		c.send(t, frame)
+	}
+	if evs := a.DrainInbound(nil); hasEvent(evs, EventDisconnect) {
+		t.Fatal("a new tick did not reset the per-tick rate window")
+	}
+
+	// The counter still trips inside the current window.
+	c.send(t, frame)
+	if evs := a.DrainInbound(nil); !hasEvent(evs, EventDisconnect) {
+		t.Fatalf("%d frames in one tick did not disconnect", maxMsgsPerTick+1)
+	}
+}
+
+// TestSessionListSwapRemoveAndSweep checks the dense session list stays
+// consistent across drop, reconnect-style add and the idle sweep.
+func TestSessionListSwapRemoveAndSweep(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	t0 := time.Unix(1_000_000, 0)
+	a.Tick(t0)
+
+	const n = 5
+	clients := make([]*testClient, n)
+	for i := range clients {
+		c := newTestClient(a, Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(41000 + i)}, uint64(i+1))
+		c.hello(t)
+		c.connect(t)
+		clients[i] = c
+	}
+	a.DrainInbound(nil)
+	sh := &a.shards[0]
+	checkShardList(t, sh)
+
+	// Dropping a middle session swap-removes the last one into its slot.
+	a.DropSession(clients[2].session)
+	checkShardList(t, sh)
+	if got := a.sessionCount(); got != n-1 {
+		t.Fatalf("%d sessions after DropSession, want %d", got, n-1)
+	}
+	for i, c := range clients {
+		if i == 2 {
+			continue
+		}
+		sh.mu.RLock()
+		_, ok := sh.sessions[c.session]
+		sh.mu.RUnlock()
+		if !ok {
+			t.Fatalf("session %d was lost by the swap-remove", i)
+		}
+	}
+
+	// One session keeps talking while the clock crosses the idle timeout. At
+	// exactly IdleTimeout since that datagram it must survive (the sweep only
+	// drops sessions strictly older).
+	a.Tick(t0.Add(2 * time.Second))
+	clients[1].send(t, protocol.AppendEmote(nil, 1))
+	a.DrainInbound(nil)
+	a.Tick(t0.Add(2*time.Second + IdleTimeout))
+
+	evs := a.DrainInbound(nil)
+	if len(evs) != n-2 {
+		t.Fatalf("%d disconnect events, want %d", len(evs), n-2)
+	}
+	for _, ev := range evs {
+		if ev.Kind != EventDisconnect || ev.Session == clients[1].session {
+			t.Fatalf("unexpected sweep event %+v", ev)
+		}
+	}
+	checkShardList(t, sh)
+	if got := a.sessionCount(); got != 1 {
+		t.Fatalf("%d sessions after the sweep, want 1", got)
+	}
+	sh.mu.RLock()
+	_, alive := sh.sessions[clients[1].session]
+	sh.mu.RUnlock()
+	if !alive {
+		t.Fatal("the recently active session was swept")
+	}
+}

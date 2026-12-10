@@ -88,8 +88,31 @@ func (in *inbound) drain(dst []InboundEvent) []InboundEvent {
 type shard struct {
 	mu       sync.RWMutex
 	sessions map[uint32]*session
-	peers    map[Addr]uint32
-	in       inbound
+	// list mirrors sessions as a dense slice so the per-tick sweep iterates
+	// contiguous pointers instead of hashing every map key. Removal is O(1)
+	// swap-remove via session.listIdx; both are guarded by mu.
+	list  []*session
+	peers map[Addr]uint32
+	in    inbound
+}
+
+// addSession appends s to the shard's dense list. The caller holds sh.mu.
+func (sh *shard) addSession(s *session) {
+	s.listIdx = len(sh.list)
+	sh.list = append(sh.list, s)
+}
+
+// removeSession swap-removes s from the shard's dense list. The caller holds
+// sh.mu and has already checked that s is present.
+func (sh *shard) removeSession(s *session) {
+	i := s.listIdx
+	last := len(sh.list) - 1
+	if i != last {
+		sh.list[i] = sh.list[last]
+		sh.list[i].listIdx = i
+	}
+	sh.list[last] = nil
+	sh.list = sh.list[:last]
 }
 
 // relOut is one reliable message waiting for its ack. body is
@@ -115,6 +138,9 @@ type session struct {
 	addr  Addr
 	sock  int
 	nonce uint64
+	// listIdx is this session's slot in shard.list, for O(1) swap-remove.
+	// Guarded by the owning shard's mu.
+	listIdx int
 
 	lastRx atomic.Int64
 	kill   atomic.Bool
@@ -131,9 +157,13 @@ type session struct {
 	outHead  int
 	outBytes int
 	arena    []byte
-	// rxMsgs and rxBytes are reset by Tick on another goroutine.
-	rxMsgs  atomic.Uint32
-	rxBytes atomic.Uint32
+	// rateEpoch is the tick window the counters belong to. tick() bumps the
+	// core-wide epoch, and the first inbound datagram of a window clears the
+	// counters, so the sweep no longer writes every session every tick.
+	// Guarded by mu, like rxMsgs and rxBytes.
+	rateEpoch uint64
+	rxMsgs    uint32
+	rxBytes   uint32
 }
 
 // pendingFrame is a decoded client frame waiting to be copied into the
@@ -167,6 +197,11 @@ type core struct {
 	// padSegs zero-pads every non-final datagram of a multi-datagram tick to
 	// DGramMax, so the Linux adapter can send the tick as one UDP GSO message.
 	padSegs atomic.Bool
+
+	// tickEpoch identifies the current rate-limit window. The serial engine
+	// bumps it in tick(); inbound handlers compare their session's rateEpoch
+	// against it under s.mu and reset lazily.
+	tickEpoch atomic.Uint64
 
 	// Per fan-out worker packing scratch; a worker is one goroutine at a time.
 	scratch  [][]byte
@@ -346,15 +381,19 @@ func (c *core) onConnect(sock int, from Addr, d []byte) {
 		old = sh.sessions[id]
 		delete(sh.sessions, id)
 		delete(sh.peers, from)
+		if old != nil {
+			sh.removeSession(old)
+		}
 	}
 	if old == nil && !c.tryAdmit() {
 		sh.mu.Unlock()
 		return // over the shared session budget
 	}
 	id := c.nextID.Add(1)<<4 | uint32(sock)
-	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, sentNext: 1, recvNext: 1}
+	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, sentNext: 1, recvNext: 1, rateEpoch: c.tickEpoch.Load()}
 	s.lastRx.Store(c.now().UnixNano())
 	sh.sessions[id] = s
+	sh.addSession(s)
 	sh.peers[from] = id
 	sh.mu.Unlock()
 
@@ -436,8 +475,13 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 
 	pending := c.pending[sock][:0]
 	drop, oooTook := false, false
+	ep := c.tickEpoch.Load()
 	s.mu.Lock()
-	s.rxBytes.Add(uint32(len(d)))
+	if s.rateEpoch != ep {
+		s.rateEpoch = ep
+		s.rxMsgs, s.rxBytes = 0, 0
+	}
+	s.rxBytes += uint32(len(d))
 	s.ack(data.Ack)
 	for _, m := range data.Rel {
 		switch {
@@ -464,7 +508,7 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 	if !drop && len(data.Unrel) > 0 {
 		drop = c.deliver(s, data.Unrel, &pending)
 	}
-	if s.rxMsgs.Load() > maxMsgsPerTick || s.rxBytes.Load() > maxBytesPerTick {
+	if s.rxMsgs > maxMsgsPerTick || s.rxBytes > maxBytesPerTick {
 		drop = true
 	}
 	s.mu.Unlock()
@@ -512,7 +556,7 @@ func (c *core) deliver(s *session, body []byte, pending *[]pendingFrame) bool {
 			return true
 		}
 		*pending = append(*pending, pendingFrame{session: s.id, opcode: f.Opcode, payload: f.Payload})
-		s.rxMsgs.Add(1)
+		s.rxMsgs++
 		p += n
 	}
 	return false
@@ -857,20 +901,24 @@ func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), em
 // tick sweeps killed and silent sessions and starts a new rate-limit window.
 func (c *core) tick(now time.Time) {
 	nowN := now.UnixNano()
+	// Start a new window; each session clears its counters lazily on the first
+	// datagram of the window instead of every session being written here.
+	c.tickEpoch.Add(1)
 	drop := c.dropBuf[:0]
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.Lock()
-		for id, s := range sh.sessions {
-			s.rxMsgs.Store(0)
-			s.rxBytes.Store(0)
+		for j := 0; j < len(sh.list); {
+			s := sh.list[j]
 			killed := s.kill.Load()
 			timedOut := nowN-s.lastRx.Load() > int64(IdleTimeout)
 			if !killed && !timedOut {
+				j++
 				continue
 			}
-			delete(sh.sessions, id)
-			if sh.peers[s.addr] == id {
+			sh.removeSession(s)
+			delete(sh.sessions, s.id)
+			if sh.peers[s.addr] == s.id {
 				delete(sh.peers, s.addr)
 			}
 			c.releaseAdmission()
@@ -899,6 +947,7 @@ func (c *core) DropSession(sessionID uint32) {
 	s.kill.Store(true)
 	sh.mu.Lock()
 	if sh.sessions[sessionID] == s {
+		sh.removeSession(s)
 		delete(sh.sessions, sessionID)
 		if sh.peers[s.addr] == sessionID {
 			delete(sh.peers, s.addr)

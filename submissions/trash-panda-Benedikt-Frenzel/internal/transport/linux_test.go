@@ -857,3 +857,20 @@ func TestLinuxConcurrentSendAndTick(t *testing.T) {
 		}
 	}
 }
+
+// TestLinuxCloseIdleLatency starts an adapter that receives nothing and checks
+// Close still returns promptly: the blocking recvmmsg must wake on SO_RCVTIMEO.
+func TestLinuxCloseIdleLatency(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	time.Sleep(pollMillis * time.Millisecond) // let the loops enter recvmmsg
+	t0 := time.Now()
+	if err := a.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if d := time.Since(t0); d > 150*time.Millisecond {
+		t.Fatalf("idle Close took %v, want < 150ms", d)
+	}
+}
