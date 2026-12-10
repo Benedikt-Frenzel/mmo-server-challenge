@@ -64,12 +64,12 @@ func (e *Engine) fanout() {
 
 func (e *Engine) fanLoop(w *fanWorker) {
 	defer e.poolWG.Done()
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 	bound := false
 	for range w.start {
 		if !bound {
 			if b, ok := e.tx.(workerThreadBinder); ok {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
 				b.BindWorkerThread(w.id)
 			}
 			bound = true
