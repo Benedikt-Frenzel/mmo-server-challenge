@@ -1609,3 +1609,66 @@ func TestSessionTableConcurrentSteadyAndChurn(t *testing.T) {
 		t.Fatalf("steady session %#x was lost", sid)
 	}
 }
+
+// TestOverflowGenerationSkipsLiveID proves an overflow generation wrap skips a
+// still-live ID instead of splicing two players, and that a shard with every
+// overflow generation live refuses the join instead of overwriting one.
+func TestOverflowGenerationSkipsLiveID(t *testing.T) {
+	c := newCore(1, MaxPorts, time.Now, func(int, Addr, []byte) {}, func(int, int, Addr, []byte) {})
+	sh := &c.shards[0]
+	sh.mu.Lock()
+	for i := 0; i < shardFastSlots-1; i++ {
+		if !sh.admit(&session{sock: 0}) {
+			t.Fatalf("fast admit %d refused", i)
+		}
+	}
+	live := &session{sock: 0}
+	if !sh.admit(live) {
+		t.Fatal("first overflow admit refused")
+	}
+	if gen := live.id >> 16; gen != 1 {
+		t.Fatalf("first overflow gen = %d, want 1", gen)
+	}
+
+	// Pretend 65,534 overflow joins have happened: the next step wraps to 1.
+	sh.ogen = 1<<16 - 1
+	wrapped := &session{sock: 0}
+	if !sh.admit(wrapped) {
+		t.Fatal("wrapped overflow admit refused")
+	}
+	if wrapped.id == live.id {
+		t.Fatalf("wrap reused live id %#x", live.id)
+	}
+	if gen := wrapped.id >> 16; gen != 2 {
+		t.Fatalf("wrapped gen = %d, want 2", gen)
+	}
+	if sh.sessions[live.id] != live {
+		t.Fatal("live overflow session was spliced")
+	}
+	if sh.sessions[wrapped.id] != wrapped {
+		t.Fatal("wrapped overflow session is not in the map")
+	}
+	listLen := len(sh.list)
+	sh.mu.Unlock()
+
+	if sh.lookup(live.id) != live || sh.lookup(wrapped.id) != wrapped {
+		t.Fatal("overflow lookups lost a session")
+	}
+
+	// Every overflow generation live: admit must refuse, not overwrite.
+	sh.mu.Lock()
+	for g := uint32(1); g < 1<<16; g++ {
+		id := g<<16 | overflowSlot<<4
+		if sh.sessions[id] == nil {
+			sh.sessions[id] = &session{id: id}
+		}
+	}
+	refused := &session{sock: 0}
+	if sh.admit(refused) {
+		t.Fatal("admit succeeded with every overflow generation live")
+	}
+	if len(sh.list) != listLen {
+		t.Fatal("refused admit still linked into the list")
+	}
+	sh.mu.Unlock()
+}

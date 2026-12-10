@@ -97,7 +97,8 @@ func (in *inbound) drain(dst []InboundEvent) []InboundEvent {
 // 16-bit generation and slot < overflowSlot, so RX and TX resolve it with one
 // atomic load and no lock: the generation makes a recycled slot's stale ID
 // miss. Sessions admitted when all fast slots are busy get the overflowSlot
-// sentinel and live in the map, which stays locked.
+// sentinel and live in the map, which stays locked. ogen is the overflow
+// generations' counter; admit picks the next free one.
 type shard struct {
 	mu       sync.RWMutex
 	sessions map[uint32]*session
@@ -107,6 +108,9 @@ type shard struct {
 	// both under mu, never on the steady-state RX/TX path.
 	free []uint32
 	gen  [shardFastSlots - 1]uint16
+	// ogen is the last overflow generation handed out; like free and gen it is
+	// only touched on admit, under mu.
+	ogen uint16
 	// list mirrors the sessions as a dense slice so the per-tick sweep
 	// iterates contiguous pointers instead of hashing every map key. Removal
 	// is O(1) swap-remove via session.listIdx; all of this is guarded by mu.
@@ -144,8 +148,9 @@ func (sh *shard) underLookup(id uint32) *session {
 }
 
 // admit assigns s a fast slot, or the overflow map when the shard's slots are
-// all in use, and links it into the shard. The caller holds sh.mu.
-func (c *core) admit(sh *shard, s *session) {
+// all in use, and links it into the shard. It reports false when every
+// overflow generation is live. The caller holds sh.mu.
+func (sh *shard) admit(s *session) bool {
 	if n := len(sh.free); n > 0 {
 		slot := sh.free[n-1]
 		sh.free = sh.free[:n-1]
@@ -157,13 +162,26 @@ func (c *core) admit(sh *shard, s *session) {
 		s.id = uint32(g)<<16 | slot<<4 | uint32(s.sock)
 		sh.fast[slot].Store(s)
 	} else {
-		// Overflow IDs carry the sentinel slot, so lookups take the map. The
-		// 16-bit sequence cannot wrap while a session is live: at most
-		// maxSessionsDefault sessions overlap in total.
-		s.id = c.nextID.Add(1)<<16 | overflowSlot<<4 | uint32(s.sock)
-		sh.sessions[s.id] = s
+		// Overflow IDs carry the sentinel slot, so lookups take the map. Step
+		// the generation past gen 0 and any ID still live: a wrap must skip a
+		// session, never splice two players under one ID.
+		for tried := 0; tried < 1<<16-1; tried++ {
+			sh.ogen++
+			if sh.ogen == 0 {
+				sh.ogen = 1
+			}
+			id := uint32(sh.ogen)<<16 | overflowSlot<<4 | uint32(s.sock)
+			if sh.sessions[id] == nil {
+				s.id = id
+				sh.sessions[id] = s
+				sh.addSession(s)
+				return true
+			}
+		}
+		return false // every overflow generation is live
 	}
 	sh.addSession(s)
+	return true
 }
 
 // detach unlinks s from its fast slot or the overflow map and from the dense
@@ -262,7 +280,6 @@ type pendingFrame struct {
 // send path (handshake replies, BYE) and the batched tick send path.
 type core struct {
 	shards   [MaxPorts]shard
-	nextID   atomic.Uint32
 	admitted atomic.Int32
 	secret   [32]byte
 	now      func() time.Time
@@ -474,7 +491,14 @@ func (c *core) onConnect(sock int, from Addr, d []byte) {
 	}
 	s := &session{addr: from, sock: sock, nonce: nonce, nextSeq: 1, sentNext: 1, recvNext: 1, rateEpoch: c.tickEpoch.Load()}
 	s.lastRx.Store(c.now().UnixNano())
-	c.admit(sh, s)
+	if !sh.admit(s) {
+		sh.mu.Unlock()
+		c.releaseAdmission()
+		if old != nil {
+			c.closeSession(old, false)
+		}
+		return // every overflow generation is live
+	}
 	sh.peers[from] = s.id
 	sh.mu.Unlock()
 
