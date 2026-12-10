@@ -22,8 +22,11 @@ import (
 
 const (
 	// AOI visibility radii (docs/CORE.md -> What every player sees).
-	aoiRadius   = 150.0
-	aoiKeep     = 155.0
+	aoiRadius = 150.0
+	// aoiKeep keeps a 1-unit hysteresis band, (150, 151], inside the 150-155
+	// spec window, so stationary 151..155 far-ring pairs age out on their next
+	// 4-tick cycle (~5.1% smaller kept circle area).
+	aoiKeep     = 151.0
 	nearRadius  = 50.0
 	farEvery    = 4
 	aoiRadius2  = aoiRadius * aoiRadius

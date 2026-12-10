@@ -891,7 +891,7 @@ func TestVisibilityLeaveBeyondAndDisconnect(t *testing.T) {
 	idA, idB := h.e.id[sa], h.e.id[sb]
 	h.step() // enter view
 
-	// Beyond the 155-unit keep radius: LEAVE on each viewer's cycle tick,
+	// Beyond the 151-unit keep radius: LEAVE on each viewer's cycle tick,
 	// within farEvery ticks, and never a stale STATE in between.
 	h.e.x[sb] = 1200
 	leftA, leftB := false, false
@@ -908,7 +908,7 @@ func TestVisibilityLeaveBeyondAndDisconnect(t *testing.T) {
 		t.Fatalf("LEAVE not sent within %d ticks: viewer a %v, viewer b %v", farEvery, leftA, leftB)
 	}
 	if visHas(h.e.vis[sa], idB) || visHas(h.e.vis[sb], idA) {
-		t.Fatal("vis still holds a player beyond 155")
+		t.Fatal("vis still holds a player beyond 151")
 	}
 
 	// Back in view, then disconnect: LEAVE again within the cycle.
@@ -1481,41 +1481,41 @@ func TestVisibilityHysteresis(t *testing.T) {
 	h.e.x[sa], h.e.y[sa] = 1000, 1000
 	idB := h.e.id[sb]
 
-	h.e.x[sb], h.e.y[sb] = 1152, 1000 // 152 units: outside the entry radius
+	h.e.x[sb], h.e.y[sb] = 1150.5, 1000 // 150.5 units: in the keep band, outside entry
 	for i := 0; i < farEvery; i++ {
 		fs := framesFor(h.step(), a.session)
 		if stateHas(fs, idB) || countOp(fs, protocol.OpInfo) != 0 || visHas(h.e.vis[sa], idB) {
-			t.Fatal("entered view at 152 units (entry radius is 150)")
+			t.Fatal("entered view at 150.5 units (entry radius is 150)")
 		}
 	}
 
-	h.e.x[sb] = 1148 // 148 units: enters on the viewer's cycle tick
+	h.e.x[sb] = 1150 // exactly 150 units: enters on the viewer's cycle tick
 	fs, _, ok := stepUntilInfo(h, a.session, idB)
 	if !ok {
-		t.Fatal("did not enter view at 148 units within the cycle")
+		t.Fatal("did not enter view at 150 units within the cycle")
 	}
 	if !visHas(h.e.vis[sa], idB) || !infoBeforeState(fs, idB) {
-		t.Fatalf("entry at 148 units without INFO before STATE: %v", opsOf(fs))
+		t.Fatalf("entry at 150 units without INFO before STATE: %v", opsOf(fs))
 	}
 
-	h.e.x[sb] = 1152 // inside the 155 keep radius, stays over a full cycle
+	h.e.x[sb] = 1150.5 // inside the 151 keep radius, stays over a full cycle
 	for i := 0; i < farEvery; i++ {
 		tick := h.e.tick
 		fs := framesFor(h.step(), a.session)
 		if !visHas(h.e.vis[sa], idB) {
-			t.Fatal("dropped at 152 units after being visible (no hysteresis)")
+			t.Fatal("dropped at 150.5 units after being visible (no hysteresis)")
 		}
 		if stateHas(fs, idB) != ((tick+h.e.id[sa])%farEvery == 0) {
 			t.Fatalf("tick %d: far STATE rhythm off inside hysteresis", tick)
 		}
 	}
 
-	h.e.x[sb] = 1200 // beyond 155: LEAVE within the cycle
+	h.e.x[sb] = 1152 // 152 units: beyond the 151 keep radius, LEAVE within the cycle
 	if _, _, ok := stepUntilLeave(h, a.session, idB); !ok {
-		t.Fatalf("no LEAVE beyond 155 units within %d ticks", farEvery)
+		t.Fatalf("no LEAVE beyond 151 units within %d ticks", farEvery)
 	}
 	if visHas(h.e.vis[sa], idB) {
-		t.Fatal("vis still holds a player beyond 155")
+		t.Fatal("vis still holds a player beyond 151")
 	}
 
 	h.e.x[sb] = 1148 // re-entry sends INFO again, before STATE
