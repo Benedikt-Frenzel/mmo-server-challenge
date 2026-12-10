@@ -336,10 +336,16 @@ func TestLinuxUringCloseNoFDLeak(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	requireRing(t, a)
+	if active, total := a.UringRings(); active != 2 || total != 2 {
+		t.Fatalf("UringRings = (%d, %d), want (2, 2)", active, total)
+	}
 	a.FlushWorker(0)
 	a.FlushWorker(1)
 	if err := a.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+	if active, total := a.UringRings(); active != 0 || total != 2 {
+		t.Fatalf("UringRings after Close = (%d, %d), want (0, 2)", active, total)
 	}
 	for w := range a.workers {
 		if a.workers[w].ring != nil {
@@ -504,6 +510,416 @@ func TestTxRingEnterRetryAndRewind(t *testing.T) {
 	if dropped, errs := a.SendStats(); dropped != 3 || errs != 2 {
 		t.Fatalf("hard-error accounting = (%d dropped, %d errs), want (3, 2)", dropped, errs)
 	}
+}
+
+// TestLinuxUringBackpressure fills a non-blocking DGRAM socketpair to EAGAIN,
+// then sends 300 messages through both the mid-tick ringSubmit (256) and
+// end-of-tick ringSubmitAll (44) paths. Draining after 150 ms must deliver
+// every datagram once with waits > 0 and zero drops/errors; Stop() must
+// unblock promptly and drop the unsent datagrams cleanly.
+func TestLinuxUringBackpressure(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "resume"
+		if shutdown {
+			name = "shutdown"
+		}
+		t.Run(name, func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(fds[1])
+			_ = unix.SetsockoptInt(fds[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096)
+
+			a := NewLinuxUDPAdapter(1)
+			a.fds[0] = fds[0]
+			a.initRings()
+			defer a.Close()
+			requireRing(t, a)
+
+			const total, msgLen = 300, 1024
+			filler := make([]byte, msgLen)
+			filler[0] = 0xff
+			fillers := 0
+			for ; ; fillers++ {
+				if _, err := unix.Write(fds[0], filler); err == unix.EAGAIN {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			msgs := make([]byte, total*msgLen)
+			for i := 0; i < total; i++ {
+				m := msgs[i*msgLen:][:msgLen]
+				m[0] = 0x7f
+				binary.LittleEndian.PutUint32(m[1:], uint32(i))
+				for k := 5; k < msgLen; k++ {
+					m[k] = byte(i*13 + k)
+				}
+			}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				b := &a.workers[0].batches[0]
+				for i := 0; i < sendBatchCap-1; i++ {
+					a.emit(0, 0, addrA, msgs[i*msgLen:][:msgLen])
+					b.msgs[i].Hdr.Name, b.msgs[i].Hdr.Namelen = nil, 0
+				}
+				// Slot 255 triggers the mid-tick ringSubmit path without an AF_INET name.
+				last := sendBatchCap - 1
+				b.iovs[last] = unix.Iovec{Base: &msgs[last*msgLen], Len: msgLen}
+				b.msgs[last].Hdr = unix.Msghdr{Iov: &b.iovs[last], Iovlen: 1}
+				b.msgs[last].Len = 0
+				b.segs[last] = 1
+				b.n = sendBatchCap
+				a.flushBatch(0, 0)
+
+				// Remaining 44 go through end-of-tick ringSubmitAll.
+				for i := sendBatchCap; i < total; i++ {
+					idx := b.n
+					a.emit(0, 0, addrA, msgs[i*msgLen:][:msgLen])
+					b.msgs[idx].Hdr.Name, b.msgs[idx].Hdr.Namelen = nil, 0
+				}
+				a.FlushWorker(0)
+			}()
+			defer func() {
+				a.Stop()
+				<-done
+			}()
+
+			select {
+			case <-done:
+				t.Fatal("a full socket discarded the io_uring batch")
+			case <-time.After(150 * time.Millisecond):
+			}
+
+			if shutdown {
+				a.Stop()
+				select {
+				case <-done:
+				case <-time.After(2 * time.Second):
+					t.Fatal("io_uring backpressure did not unblock on Stop")
+				}
+				if dropped, errs := a.SendStats(); dropped != total || errs != 0 {
+					t.Fatalf("SendStats = (%d, %d), want (%d, 0)", dropped, errs, total)
+				}
+				if waits, nanos := a.SendWaitStats(); waits == 0 || nanos == 0 {
+					t.Fatalf("SendWaitStats = (%d, %d), want waits > 0", waits, nanos)
+				}
+				return
+			}
+
+			// Drain asynchronously after the backpressure wait.
+			buf := make([]byte, msgLen+1)
+			pfd := []unix.PollFd{{Fd: int32(fds[1]), Events: unix.POLLIN}}
+			seen := make([]bool, total)
+			gotFillers, gotMsgs := 0, 0
+			deadline := time.Now().Add(5 * time.Second)
+			for gotFillers < fillers || gotMsgs < total {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out draining: fillers %d/%d, msgs %d/%d", gotFillers, fillers, gotMsgs, total)
+				}
+				n, err := unix.Read(fds[1], buf)
+				if err == unix.EAGAIN {
+					_, _ = unix.Poll(pfd, 50)
+					continue
+				}
+				if err != nil {
+					t.Fatalf("read socketpair: %v", err)
+				}
+				if n != msgLen {
+					t.Fatalf("got %d bytes, want %d", n, msgLen)
+				}
+				if buf[0] == 0xff {
+					gotFillers++
+					continue
+				}
+				if buf[0] != 0x7f {
+					t.Fatalf("unexpected tag %#x", buf[0])
+				}
+				idx := int(binary.LittleEndian.Uint32(buf[1:]))
+				if idx >= total || seen[idx] {
+					t.Fatalf("message index %d duplicate or out of range", idx)
+				}
+				seen[idx] = true
+				if !bytes.Equal(buf[:n], msgs[idx*msgLen:][:msgLen]) {
+					t.Fatalf("message %d payload corrupted", idx)
+				}
+				gotMsgs++
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("sender did not finish after draining")
+			}
+			if n, err := unix.Read(fds[1], buf); err != unix.EAGAIN {
+				t.Fatalf("extra datagram after drain (%d, %v)", n, err)
+			}
+			if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+				t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+			}
+			if waits, nanos := a.SendWaitStats(); waits == 0 || nanos == 0 {
+				t.Fatalf("SendWaitStats = (%d, %d), want waits > 0", waits, nanos)
+			}
+		})
+	}
+}
+
+// TestLinuxMidTickAutoFlush256 emits 300 single-datagram messages on one
+// (worker, socket) across both the io_uring and sendmmsg paths, proving the
+// 256-message mid-tick auto-flush delivers every datagram while keeping the
+// worker's scratch and other sockets' batches valid until FlushWorker.
+func TestLinuxMidTickAutoFlush256(t *testing.T) {
+	for _, useRing := range []bool{true, false} {
+		name := "sendmmsg"
+		if useRing {
+			name = "io_uring"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := NewLinuxUDPAdapter(1)
+			if err := a.Start(0); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer a.Close()
+			if useRing {
+				requireRing(t, a)
+			} else {
+				a.closeRings()
+			}
+
+			conns := [2]*net.UDPConn{}
+			addrs := [2]Addr{}
+			for s := range conns {
+				conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(s)})
+				if err != nil {
+					t.Fatalf("DialUDP %d: %v", s, err)
+				}
+				defer conn.Close()
+				_ = conn.SetReadBuffer(4 << 20)
+				if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				conns[s] = conn
+				addrs[s] = Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+			}
+
+			// Queue a sentinel on socket 1 in worker scratch first: socket 0's
+			// mid-tick flush at 256 must leave both scratch and socket 1 intact.
+			const total, msgLen = 300, 32
+			sentinel := make([]byte, msgLen)
+			sentinel[0] = 0x7e
+			for k := 1; k < msgLen; k++ {
+				sentinel[k] = byte(0xa0 + k)
+			}
+			off := len(a.scratch[0])
+			a.scratch[0] = append(a.scratch[0], sentinel...)
+			a.emit(0, 1, addrs[1], a.scratch[0][off:off+msgLen])
+
+			want := make([][]byte, total)
+			for i := 0; i < total; i++ {
+				off := len(a.scratch[0])
+				a.scratch[0] = append(a.scratch[0], make([]byte, msgLen)...)
+				m := a.scratch[0][off : off+msgLen]
+				m[0] = 0x7f
+				binary.LittleEndian.PutUint32(m[1:], uint32(i))
+				for k := 5; k < msgLen; k++ {
+					m[k] = byte(i*11 + k)
+				}
+				cp := append([]byte(nil), m...)
+				want[i] = cp
+				a.emit(0, 0, addrs[0], m)
+				if i == sendBatchCap-1 {
+					if a.workers[0].batches[0].n != 0 {
+						t.Fatalf("mid-tick auto-flush did not reset batch 0 at %d", sendBatchCap)
+					}
+					if a.workers[0].batches[1].n != 1 {
+						t.Fatalf("mid-tick auto-flush disturbed batch 1: n=%d", a.workers[0].batches[1].n)
+					}
+					if len(a.scratch[0]) != (1+sendBatchCap)*msgLen {
+						t.Fatalf("mid-tick auto-flush reset scratch early: len=%d", len(a.scratch[0]))
+					}
+				}
+			}
+
+			if got := a.workers[0].batches[0].n; got != total-sendBatchCap {
+				t.Fatalf("batch 0 queued %d after 300 emits, want %d", got, total-sendBatchCap)
+			}
+			if got := len(a.scratch[0]); got != (1+total)*msgLen {
+				t.Fatalf("scratch len = %d before FlushWorker, want %d", got, (1+total)*msgLen)
+			}
+
+			a.FlushWorker(0)
+			if len(a.scratch[0]) != 0 {
+				t.Fatalf("scratch len = %d after FlushWorker, want 0", len(a.scratch[0]))
+			}
+
+			got0 := readWire(t, conns[0], total)
+			seen := make([]bool, total)
+			for _, d := range got0 {
+				if len(d) != msgLen || d[0] != 0x7f {
+					t.Fatalf("socket 0 got unexpected datagram len=%d tag=%#x", len(d), d[0])
+				}
+				idx := int(binary.LittleEndian.Uint32(d[1:]))
+				if idx >= total || seen[idx] {
+					t.Fatalf("socket 0 message index %d duplicate or out of range", idx)
+				}
+				seen[idx] = true
+				if !bytes.Equal(d, want[idx]) {
+					t.Fatalf("socket 0 message %d payload differs", idx)
+				}
+			}
+			got1 := readWire(t, conns[1], 1)
+			if !bytes.Equal(got1[0], sentinel) {
+				t.Fatalf("socket 1 sentinel corrupted across socket 0 mid-tick flush")
+			}
+			if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+				t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+			}
+		})
+	}
+}
+
+// TestTxRingEnterBoundedRetryAndInFlightDrain checks the two ringEnter
+// hardening paths: bounded zero-progress ENOMEM/EAGAIN retries (plus early
+// shutdown exit) and draining already-consumed SQEs on a hard error before
+// returning.
+func TestTxRingEnterBoundedRetryAndInFlightDrain(t *testing.T) {
+	newMockRing := func(a *LinuxUDPAdapter) (*txRing, *uint32, *uint32, *uint32, *uint32) {
+		var sqHead, sqTail, cqHead, cqTail uint32
+		r := &txRing{
+			fd:      -1,
+			entries: 8,
+			sqHead:  &sqHead, sqTail: &sqTail, sqMask: 7,
+			sqArray: make([]uint32, 8), sqes: make([]ioUringSqe, 8),
+			cqHead: &cqHead, cqTail: &cqTail, cqMask: 7,
+			cqes: make([]ioUringCqe, 8),
+		}
+		a.workers[0].ring = r
+		return r, &sqHead, &sqTail, &cqHead, &cqTail
+	}
+
+	t.Run("bounded_enomem", func(t *testing.T) {
+		a := NewLinuxUDPAdapter(1)
+		b := &a.workers[0].batches[0]
+		b.n = 2
+		b.segs[0], b.segs[1] = 1, 3
+		r, _, sqTail, _, _ := newMockRing(a)
+		r.push(-1, nil, 0)
+		r.push(-1, nil, 1)
+
+		calls := 0
+		r.enter = func(submit, need uint32) unix.Errno {
+			calls++
+			return unix.ENOMEM
+		}
+		a.ringEnter(0, 2)
+		if calls != ringMaxEmptyRetries {
+			t.Fatalf("enter called %d times, want %d", calls, ringMaxEmptyRetries)
+		}
+		if r.tail != 0 || atomic.LoadUint32(sqTail) != 0 {
+			t.Fatalf("tail=%d sqTail=%d, want 0", r.tail, atomic.LoadUint32(sqTail))
+		}
+		if dropped, errs := a.SendStats(); dropped != 4 || errs != 2 {
+			t.Fatalf("SendStats = (%d, %d), want (4, 2)", dropped, errs)
+		}
+	})
+
+	t.Run("closed_breaks_early", func(t *testing.T) {
+		a := NewLinuxUDPAdapter(1)
+		b := &a.workers[0].batches[0]
+		b.n = 2
+		b.segs[0], b.segs[1] = 1, 1
+		r, _, _, _, _ := newMockRing(a)
+		r.push(-1, nil, 0)
+		r.push(-1, nil, 1)
+		a.Stop()
+
+		calls := 0
+		r.enter = func(submit, need uint32) unix.Errno {
+			calls++
+			return unix.EAGAIN
+		}
+		a.ringEnter(0, 2)
+		if calls != 1 {
+			t.Fatalf("closed ringEnter retried %d times, want 1", calls)
+		}
+		if dropped, errs := a.SendStats(); dropped != 2 || errs != 2 {
+			t.Fatalf("SendStats = (%d, %d), want (2, 2)", dropped, errs)
+		}
+	})
+
+	t.Run("hard_error_drains_in_flight", func(t *testing.T) {
+		a := NewLinuxUDPAdapter(1)
+		b := &a.workers[0].batches[0]
+		b.n = 3
+		b.segs[0], b.segs[1], b.segs[2] = 1, 2, 1
+		r, sqHead, sqTail, cqHead, cqTail := newMockRing(a)
+		for i := 0; i < 3; i++ {
+			r.push(-1, nil, uint64(i))
+		}
+
+		var calls [][2]uint32
+		r.enter = func(submit, need uint32) unix.Errno {
+			calls = append(calls, [2]uint32{submit, need})
+			switch len(calls) {
+			case 1:
+				// Kernel consumed 1 SQE (still in flight, no CQE yet) then failed with EIO.
+				*sqHead = 1
+				return unix.EIO
+			case 2:
+				// Drain call: submit must be 0, need must be 1; post the in-flight CQE.
+				r.cqes[*cqTail&r.cqMask] = ioUringCqe{UserData: 0}
+				*cqTail++
+				return 0
+			default:
+				t.Errorf("unexpected extra enter call %d: (%d, %d)", len(calls), submit, need)
+				return unix.EBADF
+			}
+		}
+		a.ringEnter(0, 3)
+
+		want := [][2]uint32{{3, 3}, {0, 1}}
+		if len(calls) != len(want) || calls[0] != want[0] || calls[1] != want[1] {
+			t.Fatalf("calls = %v, want %v", calls, want)
+		}
+		if r.tail != 1 || atomic.LoadUint32(sqTail) != 1 || *cqHead != 1 {
+			t.Fatalf("post-drain state: tail=%d sqTail=%d cqHead=%d, want 1s",
+				r.tail, atomic.LoadUint32(sqTail), *cqHead)
+		}
+		// Only the 2 unconsumed SQEs (segs 2 + 1 = 3) are dropped; SQE 0 succeeded.
+		if dropped, errs := a.SendStats(); dropped != 3 || errs != 2 {
+			t.Fatalf("SendStats = (%d, %d), want (3, 2)", dropped, errs)
+		}
+	})
+
+	t.Run("hard_error_drain_ebadf_breaks", func(t *testing.T) {
+		a := NewLinuxUDPAdapter(1)
+		b := &a.workers[0].batches[0]
+		b.n = 2
+		b.segs[0], b.segs[1] = 1, 1
+		r, sqHead, _, _, _ := newMockRing(a)
+		r.push(-1, nil, 0)
+		r.push(-1, nil, 1)
+
+		calls := 0
+		r.enter = func(submit, need uint32) unix.Errno {
+			calls++
+			if calls == 1 {
+				*sqHead = 1
+				return unix.EIO
+			}
+			return unix.EBADF
+		}
+		a.ringEnter(0, 2)
+		if calls != 2 {
+			t.Fatalf("drain with EBADF called enter %d times, want 2", calls)
+		}
+		if dropped, errs := a.SendStats(); dropped != 1 || errs != 1 {
+			t.Fatalf("SendStats = (%d, %d), want (1, 1)", dropped, errs)
+		}
+	})
 }
 
 func openFDs(t *testing.T) int {

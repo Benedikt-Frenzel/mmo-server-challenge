@@ -19,9 +19,6 @@ for kv in \
   net.core.wmem_default=1048576 \
   net.core.netdev_max_backlog=250000 \
   net.core.netdev_budget=600 \
-  net.core.optmem_max=131072 \
-  net.ipv4.udp_rmem_min=65536 \
-  net.ipv4.udp_wmem_min=65536 \
   kernel.io_uring_disabled=0
 do
   sysctl -w "$kv" >/dev/null 2>&1 || echo "setup.sh: could not set $kv" >&2
@@ -38,7 +35,9 @@ fi
 END_PORT=$(( BASE_PORT + 15 ))
 RANGE="$BASE_PORT:$END_PORT"
 
-if command -v iptables >/dev/null 2>&1; then
+# Only bypass conntrack when netfilter is already loaded; xt_CT would otherwise
+# autoload nf_conntrack on a box that intentionally kept it off.
+if [ -d "${NETFILTER_DIR:-/proc/sys/net/netfilter}" ] && command -v iptables >/dev/null 2>&1; then
   # -C only checks; -I 1 adds when absent, so repeated runs add no duplicates.
   iptables -t raw -C PREROUTING -p udp --dport "$RANGE" -j CT --notrack 2>/dev/null \
     || iptables -t raw -I PREROUTING 1 -p udp --dport "$RANGE" -j CT --notrack 2>/dev/null \
@@ -48,31 +47,35 @@ if command -v iptables >/dev/null 2>&1; then
     || true
 fi
 
-# TX fast path on the primary NIC: a deep ring so transmit bursts never drop,
-# moderate coalescing so the queue is drained promptly without per-packet IRQs,
-# and one qdisc per TX queue so multi-queue ENA does not serialize through a
-# single software queue.
+# Primary NIC fast path: deep RX/TX rings so bursts never drop, and one qdisc
+# per TX queue when a single root fq_codel would serialize multi-queue NICs.
+SYS_NET="${SYS_NET_DIR:-/sys/class/net}"
 NIC=$(ip route show default 2>/dev/null \
   | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}' || true)
 if [ -z "${NIC:-}" ]; then
-  for d in /sys/class/net/*; do
+  for d in "$SYS_NET"/*; do
+    [ -e "$d" ] || continue
     [ "$(basename "$d")" = lo ] && continue
     NIC=$(basename "$d")
     break
   done
 fi
 
-if [ -n "${NIC:-}" ] && [ -d "/sys/class/net/$NIC" ]; then
+if [ -n "${NIC:-}" ] && [ -d "$SYS_NET/$NIC" ]; then
   if command -v ethtool >/dev/null 2>&1; then
-    # First TX: byte count under "Pre-set maximums"; 1024 is a safe fallback.
-    MAX_TX=$(ethtool -g "$NIC" 2>/dev/null \
-      | awk '/Pre-set maximums/{f=1} f && $1=="TX:"{print $2; exit}' || true)
+    RING_INFO=$(ethtool -g "$NIC" 2>/dev/null || true)
+    MAX_RX=$(printf '%s\n' "$RING_INFO" \
+      | awk '/Pre-set maximums/{f=1} /Current hardware/{f=0} f && $1=="RX:"{print $2; exit}' || true)
+    MAX_TX=$(printf '%s\n' "$RING_INFO" \
+      | awk '/Pre-set maximums/{f=1} /Current hardware/{f=0} f && $1=="TX:"{print $2; exit}' || true)
+    case "$MAX_RX" in ''|*[!0-9]*) MAX_RX=1024 ;; esac
     case "$MAX_TX" in ''|*[!0-9]*) MAX_TX=1024 ;; esac
+    [ "$MAX_RX" -gt 0 ] || MAX_RX=1024
     [ "$MAX_TX" -gt 0 ] || MAX_TX=1024
-    ethtool -G "$NIC" tx "$MAX_TX" >/dev/null 2>&1 || true
-    ethtool -C "$NIC" tx-usecs 64 >/dev/null 2>&1 || true
+    ethtool -G "$NIC" rx "$MAX_RX" tx "$MAX_TX" >/dev/null 2>&1 \
+      || { ethtool -G "$NIC" rx "$MAX_RX" >/dev/null 2>&1 || true; ethtool -G "$NIC" tx "$MAX_TX" >/dev/null 2>&1 || true; }
   fi
-  TXQ=$(ls -d "/sys/class/net/$NIC"/queues/tx-* 2>/dev/null | wc -l || true)
+  TXQ=$(ls -d "$SYS_NET/$NIC"/queues/tx-* 2>/dev/null | wc -l || true)
   if [ "$TXQ" -ge 2 ] && command -v tc >/dev/null 2>&1; then
     root_qdisc=$(tc qdisc show dev "$NIC" 2>/dev/null | head -n 1 || true)
     case "$root_qdisc" in

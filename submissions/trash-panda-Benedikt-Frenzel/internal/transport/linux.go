@@ -442,6 +442,17 @@ func (a *LinuxUDPAdapter) SendWaitStats() (waits, nanos uint64) {
 	return waits, nanos
 }
 
+// UringRings returns how many fan-out workers have an active io_uring TX ring
+// out of the total worker count.
+func (a *LinuxUDPAdapter) UringRings() (active, total int) {
+	for w := range a.workers {
+		if a.workers[w].ring != nil {
+			active++
+		}
+	}
+	return active, len(a.workers)
+}
+
 // recvLoop reads one socket with recvmmsg until Close.
 func (a *LinuxUDPAdapter) recvLoop(sock int, fd int) {
 	defer a.wg.Done()

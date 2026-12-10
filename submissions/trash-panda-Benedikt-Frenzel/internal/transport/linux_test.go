@@ -758,9 +758,9 @@ func TestCloseStopsBusySocket(t *testing.T) {
 	flood.Wait()
 }
 
-// TestLinuxConcurrentSendAndTick exercises several workers sending at once,
-// the >=32-datagram batch auto-flush, and Tick on another goroutine, all under
-// the race detector.
+// TestLinuxConcurrentSendAndTick exercises several workers sending multi-datagram
+// snapshots at once while Tick runs on another goroutine, all under the race
+// detector.
 func TestLinuxConcurrentSendAndTick(t *testing.T) {
 	a := NewLinuxUDPAdapter(4)
 	if err := a.Start(0); err != nil {

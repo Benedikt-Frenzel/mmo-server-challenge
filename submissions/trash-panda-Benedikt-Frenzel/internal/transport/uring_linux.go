@@ -11,6 +11,7 @@ package transport
 import (
 	"runtime"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -20,6 +21,11 @@ const (
 	// One worker submits at most this many messages per enter; a full
 	// FlushWorker is therefore split into a few chunks.
 	txRingEntries = 512
+
+	// Bound consecutive zero-progress EAGAIN/ENOMEM retries so kernel memory
+	// pressure cannot spin a worker at 100% CPU forever.
+	ringMaxEmptyRetries = 64
+	ringSpinRetries     = 4
 
 	// uapi/linux/io_uring.h.
 	ioringOffSqRing      = 0
@@ -77,9 +83,10 @@ type ioUringCqe struct {
 }
 
 var (
-	_ [64]byte  = [unsafe.Sizeof(ioUringSqe{})]byte{}
-	_ [16]byte  = [unsafe.Sizeof(ioUringCqe{})]byte{}
-	_ [120]byte = [unsafe.Sizeof(ioUringParams{})]byte{}
+	_ [64]byte                       = [unsafe.Sizeof(ioUringSqe{})]byte{}
+	_ [16]byte                       = [unsafe.Sizeof(ioUringCqe{})]byte{}
+	_ [120]byte                      = [unsafe.Sizeof(ioUringParams{})]byte{}
+	_ [txRingEntries - sendBatchCap]struct{} // ringSubmit pushes a full batch without chunking
 )
 
 // txRing is one worker's submission and completion queues. The kernel owns the
@@ -214,25 +221,76 @@ func (r *txRing) sysEnter(submit, need uint32) unix.Errno {
 // ringEnter submits this chunk's SQEs and waits until every pushed message has
 // completed. EINTR, EAGAIN and ENOMEM are retried: the kernel may have consumed
 // some SQEs before those, so each retry resubmits only tail - sqHead and asks
-// for the completions still missing. Any other error abandons the unconsumed
-// SQEs, so a later chunk's msghdrs can never be overwritten under the kernel.
+// for the completions still missing. Consecutive zero-progress EAGAIN/ENOMEM
+// retries are bounded (and break early on shutdown when nothing is in flight)
+// so memory pressure cannot spin a worker forever. Any hard error drops and
+// rewinds only unconsumed SQEs and drains any SQEs already consumed by the
+// kernel before returning.
 func (a *LinuxUDPAdapter) ringEnter(w int, want uint32) {
 	r := a.workers[w].ring
+	chunkStart := r.tail - want
 	r.publish()
-	for reaped := uint32(0); reaped < want; {
-		submit := r.tail - atomic.LoadUint32(r.sqHead)
+	var reaped uint32
+	emptyRetries := 0
+	for reaped < want {
+		prevHead := atomic.LoadUint32(r.sqHead)
+		submit := r.tail - prevHead
 		need := want - reaped
 		errno := r.enter(submit, need)
 		switch errno {
+		case 0, unix.EINTR:
+			reaped += a.reapCQEs(w)
+			emptyRetries = 0
 		// EWOULDBLOCK is EAGAIN on Linux.
-		case 0, unix.EINTR, unix.EAGAIN, unix.ENOMEM:
-			// Retry after reaping whatever has already completed.
+		case unix.EAGAIN, unix.ENOMEM:
+			got := a.reapCQEs(w)
+			reaped += got
+			if reaped >= want {
+				return
+			}
+			head := atomic.LoadUint32(r.sqHead)
+			if head != prevHead || got > 0 {
+				emptyRetries = 0
+				continue
+			}
+			if a.closed.Load() && r.tail-head == want-reaped {
+				a.abandonAndDrain(w, chunkStart, reaped)
+				return
+			}
+			emptyRetries++
+			if emptyRetries >= ringMaxEmptyRetries {
+				a.abandonAndDrain(w, chunkStart, reaped)
+				return
+			}
+			if emptyRetries <= ringSpinRetries {
+				runtime.Gosched()
+			} else {
+				time.Sleep(time.Millisecond)
+			}
 		default:
-			a.reapCQEs(w)
-			a.abandonSQEs(w)
+			a.abandonAndDrain(w, chunkStart, reaped)
 			return
 		}
-		reaped += a.reapCQEs(w)
+	}
+}
+
+// abandonAndDrain drops and rewinds only unconsumed SQEs [sqHead, tail), then
+// waits for any SQEs the kernel already consumed in this chunk so the caller's
+// batch/scratch reset never races in-flight kernel reads.
+func (a *LinuxUDPAdapter) abandonAndDrain(w int, chunkStart, reaped uint32) {
+	r := a.workers[w].ring
+	reaped += a.reapCQEs(w)
+	consumed := a.abandonSQEs(w) - chunkStart
+	for reaped < consumed {
+		errno := r.enter(0, consumed-reaped)
+		got := a.reapCQEs(w)
+		reaped += got
+		if errno != 0 && errno != unix.EINTR && errno != unix.EAGAIN && errno != unix.ENOMEM {
+			return
+		}
+		if got == 0 && (errno == unix.EAGAIN || errno == unix.ENOMEM) {
+			runtime.Gosched()
+		}
 	}
 }
 
@@ -253,7 +311,7 @@ func (a *LinuxUDPAdapter) reapCQEs(w int) uint32 {
 
 // abandonSQEs credits the SQEs the kernel never consumed, then rewinds the
 // local tail to the kernel head so they cannot be submitted by a later chunk.
-func (a *LinuxUDPAdapter) abandonSQEs(w int) {
+func (a *LinuxUDPAdapter) abandonSQEs(w int) uint32 {
 	r := a.workers[w].ring
 	head := atomic.LoadUint32(r.sqHead)
 	for t := head; t != r.tail; t++ {
@@ -272,6 +330,7 @@ func (a *LinuxUDPAdapter) abandonSQEs(w int) {
 	}
 	r.tail = head
 	atomic.StoreUint32(r.sqTail, r.tail)
+	return head
 }
 
 // handleCQE applies the exact sendMsgs/flushBatch outcome rules to one

@@ -28,7 +28,7 @@ the Go process directly. Environment knobs:
 | `GOMEMLIMIT` | `12GiB` | Soft heap limit for the 16 GiB scoring box |
 
 On a real box, run `sudo ../../ops/tune-linux.sh` first and then `sudo ./setup.sh`
-for the extra socket-buffer and backlog tuning.
+for 32 MiB socket buffers, `io_uring` enablement, conntrack bypass (when netfilter is loaded), and NIC ring tuning.
 
 ## Controls
 
@@ -44,7 +44,7 @@ buttons plus the layer bar.
 
 | Module | Hides | Seam |
 |---|---|---|
-| `internal/transport` | 16 UDP sockets, cookie handshake, reliable lane, `recvmmsg`/`sendmmsg` | `Start`, `DrainInbound`, `SendTickBatch` |
+| `internal/transport` | 16 UDP sockets, cookie handshake, reliable lane, `recvmmsg`, per-worker `io_uring` TX (`sendmmsg` fallback), UDP GSO | `Start`, `DrainInbound`, `SendTickBatch` |
 | `internal/engine` | The 20 Hz single-writer simulation, SoA player state, spatial grid, AOI fan-out | `StepTick(now)` / `Run(ctx)` |
 | `internal/game` | Trash Panda rules: economy, shops, dumpster minigame, splats, chat, heatmap | `OnPlayerJoin`, `OnUseReward`, `HandleExtension`, `OnTick` |
 | `internal/terrain` | 400 × 400 four-layer map, exact `f32` sliding movement, hotspot path | `Load`, `Step`, `Allows`, `HotspotAt` |
@@ -59,18 +59,19 @@ testable on its own (the transport even has an in-memory adapter).
   struct-of-arrays slices; scratch buffers for visible IDs, `LEAVE` and
   `INFO` are per worker and reused forever, while each player's 13-byte `STATE`
   record is prebuilt once per tick in grid order (the grid's `rec` array) and
-  gathered straight into the zero-copy `sendmmsg` scratch. `BenchmarkEngineTick` reports
+  gathered straight into the zero-copy TX scratch. `BenchmarkEngineTick` reports
   `0 allocs/op`, asserted by `TestGameWiredTickDoesNotAllocate`, and workers diff
   visible sets through a generation-stamped slot array instead of allocating maps.
 - **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded
   once per tick, then worker goroutines diff each player's visible set using that slot array:
-  `INFO` before the first `STATE`, `LEAVE` past 155 units.
+  `INFO` before the first `STATE`, `LEAVE` past 151 units (`aoiKeep = 151`).
 - **Counting-sort spatial grid.** 400 × 400 cells, rebuilt each tick in O(players),
   so AOI queries touch only neighbouring cells. Near players get 20 Hz, far ones
   5 Hz, staggered by `(tick + id) % 4`.
-- **Batched syscalls.** `recvmmsg` in, `sendmmsg` out, one send batch per worker per
-  socket, `MSG_DONTWAIT`-style non-blocking sockets, and `IP_MTU_DISCOVER=DO` to skip
-  IP-id hashing.
+- **Batched syscalls.** `recvmmsg` in, one pure-Go `io_uring` TX ring per fan-out
+  worker out (submitting all 16 sockets per `io_uring_enter`, `sendBatchCap = 256`,
+  with automatic `sendmmsg` fallback and `UDP_SEGMENT` GSO), `MSG_DONTWAIT`-style
+  non-blocking sockets, and `IP_MTU_DISCOVER=DO` to skip IP-id hashing.
 - **Static and small.** `CGO_ENABLED=0`, `-ldflags="-s -w"`, and `GOGC=400` /
   `GOMEMLIMIT=12GiB` so the GC trades a little memory for steady 50 ms ticks.
 
@@ -94,7 +95,7 @@ TIDE_SERVER=127.0.0.1:7000 ./target/release/tide-bridge \
   --web submissions/trash-panda-Benedikt-Frenzel/web
 ```
 
-Open <http://127.0.0.1:8090>. The server is Linux-only (`recvmmsg`/`sendmmsg`); on
+Open <http://127.0.0.1:8090>. The server is Linux-only (`recvmmsg`, `io_uring` / `sendmmsg`); on
 macOS, run it inside a Linux container or VM (for example Docker).
 
 ## Benchmarks

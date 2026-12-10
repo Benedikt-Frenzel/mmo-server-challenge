@@ -128,6 +128,9 @@ func run() error {
 		return fmt.Errorf("start transport on port %d: %w", cfg.port, err)
 	}
 	defer tx.Close()
+	activeRings, totalRings := tx.UringRings()
+	log.Printf("listening on udp %d..%d workers=%d io_uring=%d/%d",
+		cfg.port, cfg.port+transport.MaxPorts-1, cfg.workers, activeRings, totalRings)
 	stopOnCancel := context.AfterFunc(ctx, tx.Stop)
 	defer stopOnCancel()
 

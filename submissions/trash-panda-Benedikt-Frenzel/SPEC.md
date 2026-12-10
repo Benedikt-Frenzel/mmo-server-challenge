@@ -12,7 +12,7 @@
 - **Challenge contract:** Strictly conforms to MMO Server Challenge v1 (`docs/CORE.md`, `docs/PROTOCOL.md`, `data/core.json`).
   - **No special-casing bots:** Bots and humans share the exact same server code path, build, and automatic broadcasts.
   - **Self-contained folder:** All source code, scripts (`install.sh`, `build.sh`, `run.sh`, `setup.sh`), `terrain.txt`, and `web/` live exclusively inside `submissions/trash-panda-Benedikt-Frenzel/`.
-  - **Normal kernel networking only:** `recvmmsg` / `sendmmsg` (and optional `UDP_SEGMENT` GSO) via `golang.org/x/sys/unix`. No kernel bypass.
+  - **Normal kernel networking only:** `recvmmsg`, per-worker `io_uring` TX (`sendmmsg` fallback), and `UDP_SEGMENT` GSO via `golang.org/x/sys/unix`. No kernel bypass.
 
 ---
 
@@ -32,7 +32,7 @@ The server is structured into **five deep modules** separated by clean **seams**
 │   transport   │◀─────▶│    engine     │◀─────▶│     game      │
 │  UDP 16-port  │ seam  │ 20 Hz SoA sim │ seam  │ Trash Panda   │
 │  Cookie/2-Lane│       │ Grid + FanOut │       │ Rules/Ext Ops │
-│  recvmmsg/GSO │       │ Core Contract │       │ Minigame/Shop │
+│ io_uring/GSO  │       │ Core Contract │       │ Minigame/Shop │
 └───────────────┘       └───────┬───────┘       └───────────────┘
                                 │
                                 ▼
@@ -63,18 +63,18 @@ The server is structured into **five deep modules** separated by clean **seams**
 - **Seam:** Stateless byte codec; 100% unit-testable with golden byte fixtures and fuzz tests.
 
 ### Module 3: `transport` (`internal/transport`)
-- **Responsibility:** Owns the 16 UDP sockets (`PORT..PORT+15`), stateless cookie handshake (`HELLO` → `CHALLENGE` → `CONNECT` → `ACCEPT`), per-session reliable lane (ordering, ack tracking, 5-tick resend, 512 KB backlog drop), 5-second idle timeout, and batched Linux `recvmmsg` / `sendmmsg` (and optional UDP GSO) I/O.
+- **Responsibility:** Owns the 16 UDP sockets (`PORT..PORT+15`), stateless cookie handshake (`HELLO` → `CHALLENGE` → `CONNECT` → `ACCEPT`), per-session reliable lane (ordering, ack tracking, 5-tick resend, 512 KB backlog drop), 5-second idle timeout, and batched Linux `recvmmsg` + per-worker `io_uring` TX (`sendBatchCap = 256`, `sendmmsg` fallback) with `UDP_SEGMENT` GSO.
 - **Interface (Seam):**
   - `Start(basePort int, onEvent func(InboundEvent)) error`
   - `DrainInbound(dst []InboundEvent) []InboundEvent` (lock-free or sharded ring-buffer drain called once per tick)
   - `SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte)` + `FlushWorker(workerID int)`
   - `DropSession(sessionID uint32)`
 - **Adapters at this seam:**
-  1. `LinuxUDPAdapter` (`recvmmsg` / `sendmmsg` on 16 sockets, production)
+  1. `LinuxUDPAdapter` (`recvmmsg` + per-worker `io_uring` TX with `sendmmsg` fallback on 16 sockets, production)
   2. `InMemoryAdapter` (in-process test harness for deterministic multi-tick simulation tests without sockets)
 
 ### Module 4: `engine` (`internal/engine`)
-- **Responsibility:** Owns the single-writer 20 Hz simulation loop, Struct-of-Arrays (SoA) player state, counting-sort 400×400 spatial grid, parallel worker-pool AOI fan-out (`0–50` @ 20 Hz, `50–155` @ 5 Hz staggered by `(tick + id) % 4 == 0`), sorted visible-ID merge-diff (`INFO` before first `STATE`, `LEAVE` beyond 155), `USE` odds roller (`data/core.json`), and `HOTSPOT` announcements.
+- **Responsibility:** Owns the single-writer 20 Hz simulation loop, Struct-of-Arrays (SoA) player state, counting-sort 400×400 spatial grid, parallel worker-pool AOI fan-out (`0–50` @ 20 Hz, `50–151` @ 5 Hz staggered by `(tick + id) % 4 == 0`), generation-stamped slot-array visible-set diff (`INFO` before first `STATE`, `LEAVE` beyond `aoiKeep = 151`), `USE` odds roller (`data/core.json`), and `HOTSPOT` announcements.
 - **Interface:**
   - `New(cfg Config, m *terrain.Map, tx transport.Transport, rules game.Rules) *Engine`
   - `StepTick(now time.Time)` (callable directly in unit/bench tests, or driven by the 50 ms wall-clock loop in `Run(ctx)`)
