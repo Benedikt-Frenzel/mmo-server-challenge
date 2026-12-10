@@ -59,7 +59,8 @@ type linuxWorker struct {
 	queued int
 	// ring is nil when io_uring is unavailable or disabled for tests; the
 	// worker then uses sendmmsg exactly as before.
-	ring *txRing
+	ring  *txRing
+	bound bool
 }
 
 // anyOpen reports that some socket batch still has a GSO train open.
@@ -93,6 +94,7 @@ type LinuxUDPAdapter struct {
 	once       sync.Once
 	wg         sync.WaitGroup
 	workers    []linuxWorker
+	boundCount atomic.Int32
 }
 
 // NewLinuxUDPAdapter builds an adapter with one send batch per fan-out worker.

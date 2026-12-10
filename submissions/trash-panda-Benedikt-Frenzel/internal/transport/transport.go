@@ -58,6 +58,9 @@ type Addr struct {
 // tick, then Close. SendTickBatch for one session and FlushWorker for one
 // worker must not run concurrently with themselves; different workers may run
 // in parallel.
+// After BindWorkerThread(w) upgrades a worker to SINGLE_ISSUER, SendTickBatch,
+// SendTickState and FlushWorker for w must stay on the OS thread locked by
+// Engine.fanLoop.
 type Transport interface {
 	// Start binds the UDP ports and starts the receive loops.
 	Start(basePort int) error

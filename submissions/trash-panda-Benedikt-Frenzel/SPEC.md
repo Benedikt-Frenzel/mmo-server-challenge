@@ -13,6 +13,7 @@
   - **No special-casing bots:** Bots and humans share the exact same server code path, build, and automatic broadcasts.
   - **Self-contained folder:** All source code, scripts (`install.sh`, `build.sh`, `run.sh`, `setup.sh`), `terrain.txt`, and `web/` live exclusively inside `submissions/trash-panda-Benedikt-Frenzel/`.
   - **Normal kernel networking only:** `recvmmsg`, per-worker `io_uring` TX (`sendmmsg` fallback), and `UDP_SEGMENT` GSO via `golang.org/x/sys/unix`. No kernel bypass.
+  - **Sysctl-only setup:** `setup.sh` applies best-effort kernel settings for socket buffers, receive backlog and budget, and `io_uring` availability.
 
 ---
 
@@ -64,7 +65,12 @@ The server is structured into **five deep modules** separated by clean **seams**
 
 ### Module 3: `transport` (`internal/transport`)
 - **Responsibility:** Owns the 16 UDP sockets (`PORT..PORT+15`), stateless cookie handshake (`HELLO` → `CHALLENGE` → `CONNECT` → `ACCEPT`), per-session reliable lane (ordering, ack tracking, 5-tick resend, 512 KB backlog drop), and a dense session list per socket for the 5-second idle sweep.
-- **Linux I/O:** Receives with blocking `recvmmsg(MSG_WAITFORONE)` and a 25 ms socket timeout, and sends with `MSG_DONTWAIT`. Each worker has an `io_uring` ring (`sendBatchCap = 256`) with fixed-file sockets when registration succeeds. Direct `IORING_OP_SEND` supplies the destination in `addr2` and uses sticky `UDP_SEGMENT=1400` to split datagram trains. This addressed SEND requires Linux 6.2 or newer. The other send paths use `IORING_OP_SENDMSG` or `sendmmsg`. Startup reports the ring count, fixed-file count, and selected send mode.
+- **Session lookup:** Each socket shard has 4,095 atomic slots for lock-free lookups. Lookups compare the full ID, including its generation, against the loaded session. A locked map handles overflow.
+- **Linux I/O:** Receives with blocking `recvmmsg(MSG_WAITFORONE)` and a 25 ms socket timeout, and sends with `MSG_DONTWAIT`.
+  Each worker has a 1,024-entry `io_uring` ring with fixed-file sockets when registration succeeds. A worker flushes all its socket batches at 512 queued messages once the current GSO train is complete.
+  Rings use `COOP_TASKRUN | NO_SQARRAY` where supported. Each parallel fan-out worker locks its OS thread before attempting the upgrade to `SINGLE_ISSUER | DEFER_TASKRUN` and submits from that thread thereafter.
+  Direct `IORING_OP_SEND` supplies the destination in `addr2` and uses sticky `UDP_SEGMENT=1400` to split datagram trains. This addressed SEND requires Linux 6.2 or newer. Paths that need a `Msghdr`, including `IORING_OP_SENDMSG` and `sendmmsg`, build it lazily.
+  Startup reports the ring count, fixed-file count, and send mode. The post-bind log reports how many workers upgraded.
 - **Interface (Seam):**
   - `Start(basePort int) error` / `Close() error`
   - `Tick(now time.Time)` / `DrainInbound(dst []InboundEvent) []InboundEvent` (sharded inbound queue drain)
@@ -82,7 +88,7 @@ The server is structured into **five deep modules** separated by clean **seams**
 - **Performance invariants:**
   - **0 heap allocations per tick** in steady state (`AllocsPerRun == 0` verified by Go benchmark).
   - Preallocated flat SoA arrays sized up to `MaxPlayers` (e.g. 65,536 slots, ~20 MB total).
-  - Partition active slots by socket into worker lists once per tick. Reuse per-worker scratch for the visible set, grid indexes, and `LEAVE` IDs.
+  - Partition active slots by socket in spatial grid order once per tick. Split the AOI scan into an interior loop without distance checks and a fringe that tests each candidate. Reuse per-worker scratch for the visible set, grid indexes, and `LEAVE` IDs.
   - Encode each active player's 13-byte `STATE` record **once per tick** in grid order before parallel fan-out. Near-only ticks skip rewriting the retention stamps for already-visible players. The full-cycle leave pass uses those stamps.
 
 ### Module 5: `game` (`internal/game`)

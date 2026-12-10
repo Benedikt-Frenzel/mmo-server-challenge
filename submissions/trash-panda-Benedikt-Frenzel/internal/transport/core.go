@@ -127,24 +127,28 @@ func fastSlot(id uint32) (int, bool) {
 
 // lookup resolves a session ID. A fast-slot ID touches no lock and no map.
 func (sh *shard) lookup(id uint32) *session {
-	if _, ok := fastSlot(id); !ok {
-		sh.mu.RLock()
-		s := sh.sessions[id]
-		sh.mu.RUnlock()
-		return s
+	if slot, ok := fastSlot(id); ok {
+		return sh.lookupFast(id, slot)
 	}
-	return sh.underLookup(id)
+	sh.mu.RLock()
+	s := sh.sessions[id]
+	sh.mu.RUnlock()
+	return s
 }
 
 // underLookup is lookup for a caller that already holds sh.mu.
 func (sh *shard) underLookup(id uint32) *session {
 	if slot, ok := fastSlot(id); ok {
-		if s := sh.fast[slot].Load(); s != nil && s.id == id {
-			return s
-		}
-		return nil
+		return sh.lookupFast(id, slot)
 	}
 	return sh.sessions[id]
+}
+
+func (sh *shard) lookupFast(id uint32, slot int) *session {
+	if s := sh.fast[slot].Load(); s != nil && s.id == id {
+		return s
+	}
+	return nil
 }
 
 // admit assigns s a fast slot, or the overflow map when the shard's slots are
@@ -378,17 +382,6 @@ func (c *core) cookie(a Addr, nonce, epoch uint64) uint64 {
 	h.Write(msg[:])
 	var sum [sha256.Size]byte
 	return binary.LittleEndian.Uint64(h.Sum(sum[:0]))
-}
-
-func (c *core) sessionCount() int {
-	n := 0
-	for i := range c.shards {
-		sh := &c.shards[i]
-		sh.mu.RLock()
-		n += len(sh.list)
-		sh.mu.RUnlock()
-	}
-	return n
 }
 
 // SetMaxSessions caps how many sessions the transport admits across all

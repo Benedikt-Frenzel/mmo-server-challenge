@@ -9,6 +9,7 @@ package transport
 // same code works on amd64 and arm64 without cgo.
 
 import (
+	"log"
 	"runtime"
 	"sync/atomic"
 	"time"
@@ -527,16 +528,18 @@ func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
 	}
 }
 
-// BindWorkerThread moves worker w to a SINGLE_ISSUER | DEFER_TASKRUN ring
-// created on the calling thread. Call it once from the runtime.LockOSThread
-// bound goroutine that will submit this worker's SQEs, before its first send:
-// the kernel then rejects enters from any other task. A kernel that refuses
-// either flag keeps the existing ring unchanged.
+// BindWorkerThread tries to upgrade worker w to SINGLE_ISSUER | DEFER_TASKRUN.
+// All subsequent submits for an upgraded worker must stay on the OS thread
+// locked by Engine.fanLoop before it calls BindWorkerThread.
 func (a *LinuxUDPAdapter) BindWorkerThread(w int) {
 	if w < 0 || w >= len(a.workers) {
 		return
 	}
 	ws := &a.workers[w]
+	if ws.bound {
+		return
+	}
+	defer a.finishBind(ws)
 	old := ws.ring
 	if old == nil || old.singleIssuer {
 		return
@@ -553,6 +556,28 @@ func (a *LinuxUDPAdapter) BindWorkerThread(w int) {
 	a.registerFixedFilesOn(r)
 	ws.ring = r
 	old.close()
+}
+
+func (a *LinuxUDPAdapter) finishBind(ws *linuxWorker) {
+	ws.bound = true
+	total := len(a.workers)
+	// Each worker publishes its ring before incrementing the count.
+	if int(a.boundCount.Add(1)) == total {
+		single, fixed := a.boundRings()
+		log.Printf("io_uring bound: single_issuer=%d/%d fixed=%d/%d", single, total, fixed, total)
+	}
+}
+
+// boundRings counts the final modes after all workers finish binding.
+func (a *LinuxUDPAdapter) boundRings() (single, fixed int) {
+	const boundFlags = ioringSetupSingleIssuer | ioringSetupDeferTaskrun
+	for w := range a.workers {
+		if r := a.workers[w].ring; r != nil && r.flags&boundFlags == boundFlags {
+			single++
+		}
+	}
+	fixed, _ = a.FixedFiles()
+	return single, fixed
 }
 
 // initRings gives each worker a ring. A failed setup (ENOSYS, EPERM, ENOMEM,

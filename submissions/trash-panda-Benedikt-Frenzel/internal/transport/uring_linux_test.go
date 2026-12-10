@@ -30,6 +30,20 @@ func requireRing(t *testing.T, a *LinuxUDPAdapter) {
 	}
 }
 
+func requireDeferredRing(t *testing.T, a *LinuxUDPAdapter) {
+	t.Helper()
+	requireRing(t, a)
+	r, err := newTxRingWithFlags(txRingEntries,
+		ioringSetupSingleIssuer|ioringSetupDeferTaskrun|ioringSetupCoopTaskrun)
+	if err == unix.EINVAL {
+		t.Skipf("kernel rejected SINGLE_ISSUER | DEFER_TASKRUN: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("probe deferred ring: %v", err)
+	}
+	r.close()
+}
+
 func TestLinuxUringSendTickState(t *testing.T) {
 	a := NewLinuxUDPAdapter(1)
 	if err := a.Start(0); err != nil {
@@ -1670,7 +1684,7 @@ func TestLinuxUringBindWorkerThread(t *testing.T) {
 		t.Fatalf("Start: %v", err)
 	}
 	defer a.Close()
-	requireRing(t, a)
+	requireDeferredRing(t, a)
 
 	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
 	if err != nil {

@@ -12,6 +12,17 @@ import (
 	"trash-panda/internal/protocol"
 )
 
+func (c *core) sessionCount() int {
+	n := 0
+	for i := range c.shards {
+		sh := &c.shards[i]
+		sh.mu.RLock()
+		n += len(sh.list)
+		sh.mu.RUnlock()
+	}
+	return n
+}
+
 func hasEvent(evs []InboundEvent, kind EventKind) bool {
 	for i := range evs {
 		if evs[i].Kind == kind {

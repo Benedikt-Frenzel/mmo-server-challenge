@@ -28,7 +28,7 @@ the Go process directly. Environment knobs:
 | `GOMEMLIMIT` | `12GiB` | Soft heap limit for the 16 GiB scoring box |
 
 On a real box, run `sudo ../../ops/tune-linux.sh` first and then `sudo ./setup.sh`
-for 32 MiB socket buffers, `io_uring` enablement, conntrack bypass (when netfilter is loaded), and NIC ring tuning.
+for sysctl-only tuning, including 32 MiB socket buffers and `io_uring` enablement.
 
 ## Controls
 
@@ -64,20 +64,26 @@ testable on its own (the transport even has an in-memory adapter).
   visible sets through a generation-stamped slot array instead of allocating maps.
 - **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded
   once per tick and `SendTickState` gathers it directly into outgoing datagrams.
-  Active slots are partitioned by socket before the workers run. Workers skip
-  rewriting retention stamps for already-visible players on near-only ticks.
+  Active slots are partitioned by socket in spatial grid order. The AOI scan
+  splits out the interior loop, where candidates need no distance check.
+  Workers skip rewriting retention stamps for already-visible players on near-only ticks.
   The full cycle diffs the visible set. `INFO` precedes the first `STATE` and
   `LEAVE` uses the 151-unit retention radius.
 - **Counting-sort spatial grid.** 400 × 400 cells, rebuilt each tick in O(players),
   so AOI queries touch only neighbouring cells. Near players get 20 Hz, far ones
   5 Hz, staggered by `(tick + id) % 4`.
+- **Lock-free session lookup.** Each socket shard has 4,095 atomic session
+  slots with generation-checked IDs and a locked overflow map.
 - **Batched syscalls.** Each blocking UDP socket receives with
   `recvmmsg(MSG_WAITFORONE)` and a 25 ms receive timeout. All sends use
-  `MSG_DONTWAIT`. Each fan-out worker submits its socket batches through one
-  `io_uring` ring, using registered sockets and direct `IORING_OP_SEND` with
-  sticky `UDP_SEGMENT=1400` when supported. Startup logs show active rings
-  (`io_uring`), registered file tables (`fixed`), and the send path
-  (`send=direct|sendmsg|sendmmsg`).
+  `MSG_DONTWAIT`. Each fan-out worker shares one 1,024-entry `io_uring` ring
+  across sockets and flushes at 512 queued messages once the current GSO
+  train is complete. Rings use `COOP_TASKRUN | NO_SQARRAY` where supported.
+  The parallel workers lock one OS thread each and upgrade to
+  `SINGLE_ISSUER | DEFER_TASKRUN` where supported. Direct `IORING_OP_SEND` uses registered
+  sockets and sticky `UDP_SEGMENT=1400` where supported. The transport builds
+  `Msghdr` lazily for paths that need it. Startup logs report the initial ring
+  and send modes. The post-bind log reports how many workers upgraded.
 - **Staggered heatmaps.** The server samples density every 100 ticks and sends
   the same sample to four slot cohorts over four consecutive ticks.
 - **Static and small.** `CGO_ENABLED=0`, `-ldflags="-s -w"`, and `GOGC=400` /
