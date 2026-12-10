@@ -327,7 +327,9 @@ func AppendStateGrid(dst []byte, tick uint32, records []byte, idx []uint32) []by
 	dst = appendU16(dst, uint16(len(idx)))
 	start := len(dst)
 	need := len(idx) * StateRecordSize
-	dst = slices.Grow(dst, need)
+	if cap(dst)-len(dst) < need {
+		dst = slices.Grow(dst, need) // pre-sized callers skip the grow entirely
+	}
 	dst = dst[:len(dst)+need]
 	p := start
 	if len(idx) == 0 {

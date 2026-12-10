@@ -2025,7 +2025,7 @@ func BenchmarkEngineTick(b *testing.B) {
 	a.Tick(now)
 
 	clients := make([]*testClient, players)
-	byID := make([]*testClient, players+1)
+	byID := make(map[uint32]*testClient, players)
 	for i := range clients {
 		c := newTestClient(b, a, i%transport.MaxPorts, uint16(10000+i), uint64(i+1))
 		c.hello()
@@ -2036,7 +2036,7 @@ func BenchmarkEngineTick(b *testing.B) {
 	e.StepTick(now)
 	now = now.Add(50 * time.Millisecond)
 	for _, c := range clients {
-		byID[c.session>>4] = c
+		byID[c.session] = c
 	}
 
 	// Spread the crowd over a busy square, then drain the join traffic.
@@ -2055,7 +2055,7 @@ func BenchmarkEngineTick(b *testing.B) {
 			if len(dg) < protocol.DataHdr || dg[0] != protocol.KindData {
 				continue
 			}
-			c := byID[binary.LittleEndian.Uint32(dg[1:])>>4]
+			c := byID[binary.LittleEndian.Uint32(dg[1:])]
 			if c != nil {
 				if rn := binary.LittleEndian.Uint32(dg[13:]); rn > c.recvNext {
 					c.recvNext = rn

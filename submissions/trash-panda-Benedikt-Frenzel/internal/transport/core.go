@@ -41,6 +41,13 @@ const (
 	maxSessionsDefault = 65536
 	inEventsMax        = 8192
 	inBytesMax         = 1 << 20
+
+	// shardFastSlots is the session-ID slot space of one shard. Slots
+	// 0..shardFastSlots-2 index shard.fast directly; the last slot is the
+	// sentinel that routes a shard's overflow sessions to the locked map.
+	// 16 shards x 4,095 fast slots = 65,520 lock-free sessions.
+	shardFastSlots = 4096
+	overflowSlot   = shardFastSlots - 1
 )
 
 // inbound is the receive arena: the receive goroutines copy frame payloads
@@ -85,15 +92,90 @@ func (in *inbound) drain(dst []InboundEvent) []InboundEvent {
 // shard is one socket's slice of the session table. Session IDs carry the
 // socket index in their low 4 bits, so every lookup touches one shard and one
 // inbound arena.
+//
+// A session ID is gen<<16 | slot<<4 | sock. A fast-slot ID has a non-zero
+// 16-bit generation and slot < overflowSlot, so RX and TX resolve it with one
+// atomic load and no lock: the generation makes a recycled slot's stale ID
+// miss. Sessions admitted when all fast slots are busy get the overflowSlot
+// sentinel and live in the map, which stays locked.
 type shard struct {
 	mu       sync.RWMutex
 	sessions map[uint32]*session
-	// list mirrors sessions as a dense slice so the per-tick sweep iterates
-	// contiguous pointers instead of hashing every map key. Removal is O(1)
-	// swap-remove via session.listIdx; both are guarded by mu.
+	fast     [shardFastSlots - 1]atomic.Pointer[session]
+	// free holds the unused fast slot indexes; gen carries each slot's last
+	// generation so a reused slot never repeats an ID. Admit and close mutate
+	// both under mu, never on the steady-state RX/TX path.
+	free []uint32
+	gen  [shardFastSlots - 1]uint16
+	// list mirrors the sessions as a dense slice so the per-tick sweep
+	// iterates contiguous pointers instead of hashing every map key. Removal
+	// is O(1) swap-remove via session.listIdx; all of this is guarded by mu.
 	list  []*session
 	peers map[Addr]uint32
 	in    inbound
+}
+
+// fastSlot returns id's fast slot and whether the ID takes the lock-free path.
+func fastSlot(id uint32) (int, bool) {
+	slot := int((id >> 4) & (shardFastSlots - 1))
+	return slot, id>>16 != 0 && slot != overflowSlot
+}
+
+// lookup resolves a session ID. A fast-slot ID touches no lock and no map.
+func (sh *shard) lookup(id uint32) *session {
+	if _, ok := fastSlot(id); !ok {
+		sh.mu.RLock()
+		s := sh.sessions[id]
+		sh.mu.RUnlock()
+		return s
+	}
+	return sh.underLookup(id)
+}
+
+// underLookup is lookup for a caller that already holds sh.mu.
+func (sh *shard) underLookup(id uint32) *session {
+	if slot, ok := fastSlot(id); ok {
+		if s := sh.fast[slot].Load(); s != nil && s.id == id {
+			return s
+		}
+		return nil
+	}
+	return sh.sessions[id]
+}
+
+// admit assigns s a fast slot, or the overflow map when the shard's slots are
+// all in use, and links it into the shard. The caller holds sh.mu.
+func (c *core) admit(sh *shard, s *session) {
+	if n := len(sh.free); n > 0 {
+		slot := sh.free[n-1]
+		sh.free = sh.free[:n-1]
+		g := sh.gen[slot] + 1
+		if g == 0 {
+			g = 1 // gen 0 marks the overflow fallback
+		}
+		sh.gen[slot] = g
+		s.id = uint32(g)<<16 | slot<<4 | uint32(s.sock)
+		sh.fast[slot].Store(s)
+	} else {
+		// Overflow IDs carry the sentinel slot, so lookups take the map. The
+		// 16-bit sequence cannot wrap while a session is live: at most
+		// maxSessionsDefault sessions overlap in total.
+		s.id = c.nextID.Add(1)<<16 | overflowSlot<<4 | uint32(s.sock)
+		sh.sessions[s.id] = s
+	}
+	sh.addSession(s)
+}
+
+// detach unlinks s from its fast slot or the overflow map and from the dense
+// list. The caller holds sh.mu.
+func (sh *shard) detach(s *session) {
+	if slot, ok := fastSlot(s.id); ok {
+		sh.fast[slot].Store(nil)
+		sh.free = append(sh.free, uint32(slot))
+	} else {
+		delete(sh.sessions, s.id)
+	}
+	sh.removeSession(s)
 }
 
 // addSession appends s to the shard's dense list. The caller holds sh.mu.
@@ -228,6 +310,9 @@ func newCore(workers, sockets int, now func() time.Time, send func(int, Addr, []
 		sh := &c.shards[i]
 		sh.sessions = make(map[uint32]*session)
 		sh.peers = make(map[Addr]uint32)
+		for j := shardFastSlots - 2; j >= 0; j-- {
+			sh.free = append(sh.free, uint32(j))
+		}
 		sh.in.arenas[0] = make([]byte, 0, arenaCap)
 		sh.in.arenas[1] = make([]byte, 0, arenaCap)
 	}
@@ -283,7 +368,7 @@ func (c *core) sessionCount() int {
 	for i := range c.shards {
 		sh := &c.shards[i]
 		sh.mu.RLock()
-		n += len(sh.sessions)
+		n += len(sh.list)
 		sh.mu.RUnlock()
 	}
 	return n
@@ -349,9 +434,7 @@ func (c *core) onDatagram(sock int, from Addr, d []byte) {
 			return
 		}
 		sh := &c.shards[sessionSock(id)]
-		sh.mu.RLock()
-		s := sh.sessions[id]
-		sh.mu.RUnlock()
+		s := sh.lookup(id)
 		if s == nil || s.addr != from {
 			return
 		}
@@ -373,34 +456,32 @@ func (c *core) onConnect(sock int, from Addr, d []byte) {
 	sh.mu.Lock()
 	var old *session
 	if id, ok := sh.peers[from]; ok {
-		if s := sh.sessions[id]; s != nil && !s.kill.Load() && s.nonce == nonce {
+		s := sh.underLookup(id)
+		if s != nil && !s.kill.Load() && s.nonce == nonce {
 			sh.mu.Unlock()
 			c.sendAccept(s) // our ACCEPT was lost: say it again
 			return
 		}
-		old = sh.sessions[id]
-		delete(sh.sessions, id)
+		old = s
 		delete(sh.peers, from)
 		if old != nil {
-			sh.removeSession(old)
+			sh.detach(old)
 		}
 	}
 	if old == nil && !c.tryAdmit() {
 		sh.mu.Unlock()
 		return // over the shared session budget
 	}
-	id := c.nextID.Add(1)<<4 | uint32(sock)
-	s := &session{id: id, addr: from, sock: sock, nonce: nonce, nextSeq: 1, sentNext: 1, recvNext: 1, rateEpoch: c.tickEpoch.Load()}
+	s := &session{addr: from, sock: sock, nonce: nonce, nextSeq: 1, sentNext: 1, recvNext: 1, rateEpoch: c.tickEpoch.Load()}
 	s.lastRx.Store(c.now().UnixNano())
-	sh.sessions[id] = s
-	sh.addSession(s)
-	sh.peers[from] = id
+	c.admit(sh, s)
+	sh.peers[from] = s.id
 	sh.mu.Unlock()
 
 	if old != nil {
 		c.closeSession(old, false) // a new connection from the same address
 	}
-	sh.in.push(EventConnect, id, 0, nil)
+	sh.in.push(EventConnect, s.id, 0, nil)
 	c.sendAccept(s)
 }
 
@@ -415,7 +496,9 @@ func (c *core) sendBye(s *session) {
 }
 
 // closeSession ends a session exactly once (the CAS decides who reports it)
-// and tells the engine.
+// and tells the engine. It unlinks the session at once, so sendTick and onData
+// stop finding it; a goroutine that already loaded it still sees kill under
+// s.mu (send) or drops on the kill check (receive).
 func (c *core) closeSession(s *session, bye bool) {
 	if !s.kill.CompareAndSwap(false, true) {
 		return
@@ -423,7 +506,17 @@ func (c *core) closeSession(s *session, bye bool) {
 	if bye {
 		c.sendBye(s)
 	}
-	c.shards[sessionSock(s.id)].in.push(EventDisconnect, s.id, 0, nil)
+	sh := &c.shards[sessionSock(s.id)]
+	sh.mu.Lock()
+	if sh.underLookup(s.id) == s {
+		sh.detach(s)
+		if sh.peers[s.addr] == s.id {
+			delete(sh.peers, s.addr)
+		}
+		c.releaseAdmission()
+	}
+	sh.mu.Unlock()
+	sh.in.push(EventDisconnect, s.id, 0, nil)
 }
 
 func (c *core) onData(sock int, from Addr, d []byte) {
@@ -432,9 +525,7 @@ func (c *core) onData(sock int, from Addr, d []byte) {
 		return
 	}
 	sh := &c.shards[sock]
-	sh.mu.RLock()
-	s := sh.sessions[data.Session]
-	sh.mu.RUnlock()
+	s := sh.lookup(data.Session)
 	if s == nil || s.addr != from || s.kill.Load() {
 		return
 	}
@@ -696,10 +787,7 @@ func (c *core) sendTick(workerID int, sessionID uint32, tick uint32, rel, unreli
 	if cap(c.scratch[workerID])-len(c.scratch[workerID]) < maxPackBytes {
 		c.flush(workerID)
 	}
-	sh := &c.shards[sessionSock(sessionID)]
-	sh.mu.RLock()
-	s := sh.sessions[sessionID]
-	sh.mu.RUnlock()
+	s := c.shards[sessionSock(sessionID)].lookup(sessionID)
 	if s == nil {
 		return
 	}
@@ -996,18 +1084,16 @@ func (c *core) tick(now time.Time) {
 		for j := 0; j < len(sh.list); {
 			s := sh.list[j]
 			killed := s.kill.Load()
-			timedOut := nowN-s.lastRx.Load() > int64(IdleTimeout)
-			if !killed && !timedOut {
+			if !killed && nowN-s.lastRx.Load() <= int64(IdleTimeout) {
 				j++
 				continue
 			}
-			sh.removeSession(s)
-			delete(sh.sessions, s.id)
+			sh.detach(s) // swap-removes the last entry into j; do not advance
 			if sh.peers[s.addr] == s.id {
 				delete(sh.peers, s.addr)
 			}
 			c.releaseAdmission()
-			if timedOut {
+			if !killed {
 				drop = append(drop, s)
 			}
 		}
@@ -1023,17 +1109,14 @@ func (c *core) tick(now time.Time) {
 // DropSession removes a session the engine asked to drop and says BYE.
 func (c *core) DropSession(sessionID uint32) {
 	sh := &c.shards[sessionSock(sessionID)]
-	sh.mu.RLock()
-	s := sh.sessions[sessionID]
-	sh.mu.RUnlock()
+	s := sh.lookup(sessionID)
 	if s == nil {
 		return
 	}
 	s.kill.Store(true)
 	sh.mu.Lock()
-	if sh.sessions[sessionID] == s {
-		sh.removeSession(s)
-		delete(sh.sessions, sessionID)
+	if sh.underLookup(sessionID) == s {
+		sh.detach(s)
 		if sh.peers[s.addr] == sessionID {
 			delete(sh.peers, s.addr)
 		}

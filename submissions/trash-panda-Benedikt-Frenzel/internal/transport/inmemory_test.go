@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -180,9 +182,7 @@ func TestOutOfOrderBounded(t *testing.T) {
 		c.sendData(t, 1, []uint32{seq}, [][]byte{frame(seq)}, nil)
 	}
 	sh := &a.shards[sessionSock(c.session)]
-	sh.mu.RLock()
-	s := sh.sessions[c.session]
-	sh.mu.RUnlock()
+	s := sh.lookup(c.session)
 	s.mu.Lock()
 	held, arena := len(s.ooo), cap(s.oooArena)
 	s.mu.Unlock()
@@ -241,9 +241,7 @@ func TestOutOfOrderArenaCompacts(t *testing.T) {
 	c.sendData(t, 1, []uint32{future}, [][]byte{body}, nil)
 
 	sh := &a.shards[sessionSock(c.session)]
-	sh.mu.RLock()
-	s := sh.sessions[c.session]
-	sh.mu.RUnlock()
+	s := sh.lookup(c.session)
 
 	seq := uint32(1)
 	// Enough closed gaps to cross maxOOO*RelMax bytes if nothing is reclaimed.
@@ -1259,16 +1257,18 @@ func TestInboundRateLimits(t *testing.T) {
 	})
 }
 
-// checkShardList asserts that the shard's dense session list and its map agree.
+// checkShardList asserts that the shard's dense session list agrees with its
+// fast slots and overflow map.
 func checkShardList(t *testing.T, sh *shard) {
 	t.Helper()
 	sh.mu.RLock()
 	defer sh.mu.RUnlock()
-	if len(sh.list) != len(sh.sessions) {
-		t.Fatalf("dense list has %d sessions, map has %d", len(sh.list), len(sh.sessions))
+	fast := shardFastSlots - 1 - len(sh.free)
+	if len(sh.list) != fast+len(sh.sessions) {
+		t.Fatalf("dense list has %d sessions, fast+map has %d+%d", len(sh.list), fast, len(sh.sessions))
 	}
 	for i, s := range sh.list {
-		if s == nil || s.listIdx != i || sh.sessions[s.id] != s {
+		if s == nil || s.listIdx != i || sh.underLookup(s.id) != s {
 			t.Fatalf("dense list slot %d is inconsistent", i)
 		}
 	}
@@ -1338,10 +1338,7 @@ func TestSessionListSwapRemoveAndSweep(t *testing.T) {
 		if i == 2 {
 			continue
 		}
-		sh.mu.RLock()
-		_, ok := sh.sessions[c.session]
-		sh.mu.RUnlock()
-		if !ok {
+		if sh.lookup(c.session) == nil {
 			t.Fatalf("session %d was lost by the swap-remove", i)
 		}
 	}
@@ -1367,9 +1364,7 @@ func TestSessionListSwapRemoveAndSweep(t *testing.T) {
 	if got := a.sessionCount(); got != 1 {
 		t.Fatalf("%d sessions after the sweep, want 1", got)
 	}
-	sh.mu.RLock()
-	_, alive := sh.sessions[clients[1].session]
-	sh.mu.RUnlock()
+	alive := sh.lookup(clients[1].session) != nil
 	if !alive {
 		t.Fatal("the recently active session was swept")
 	}
@@ -1404,5 +1399,213 @@ func TestSessionListConcurrentJoinLeaveAndSweep(t *testing.T) {
 	checkShardList(t, sh)
 	if n := a.admitted.Load(); n != 0 {
 		t.Fatalf("%d admissions remain after sweep", n)
+	}
+}
+
+// TestFastSlotReuseGeneration checks that a closed session's slot is reused
+// under a new generation: the stale ID neither resolves nor sends, and the new
+// session is unaffected.
+func TestFastSlotReuseGeneration(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	c := newTestClient(a, addrA, 7)
+	c.hello(t)
+	c.connect(t)
+	idA := c.session
+	if slot, ok := fastSlot(idA); !ok || slot != 0 {
+		t.Fatalf("first session id %#x has slot %d (fast %v), want fast slot 0", idA, slot, ok)
+	}
+
+	c.bye(t)
+	a.DrainInbound(nil)
+	if s := a.shards[0].lookup(idA); s != nil {
+		t.Fatalf("closed session %#x still resolves", idA)
+	}
+
+	c2 := newTestClient(a, addrA, 8)
+	c2.hello(t)
+	c2.connect(t)
+	idB := c2.session
+	if idB == idA {
+		t.Fatalf("slot reuse repeated id %#x", idA)
+	}
+	if sessionSock(idA) != sessionSock(idB) {
+		t.Fatalf("sock changed across reuse: %d -> %d", sessionSock(idA), sessionSock(idB))
+	}
+	if slot, _ := fastSlot(idB); slot != 0 {
+		t.Fatalf("reused session id %#x took slot %d, want 0", idB, slot)
+	}
+	a.DrainInbound(nil)
+
+	// A datagram carrying the stale ID is dropped.
+	d, at := protocol.AppendDataHeader(nil, idA, 0, 0, 1, 0, 1)
+	d = protocol.AppendRel(d, 1, protocol.AppendMove(nil, 1, 0, 0))
+	protocol.SetNRel(d, at, 1)
+	a.Inject(0, addrA, d)
+	if evs := a.DrainInbound(nil); len(evs) != 0 {
+		t.Fatalf("stale session delivered %d events", len(evs))
+	}
+
+	// A stale SendTickBatch is a no-op.
+	a.SendTickBatch(0, idA, 1, protocol.AppendMove(nil, 1, 0, 0), nil)
+	if sent := a.TakeSent(nil); len(sent) != 0 {
+		t.Fatalf("stale SendTickBatch sent %d datagrams", len(sent))
+	}
+
+	// The live session still works on both lanes.
+	c2.sendData(t, 1, []uint32{1}, [][]byte{protocol.AppendMove(nil, 1, 0, 0)}, nil)
+	if evs := a.DrainInbound(nil); !hasEvent(evs, EventMessage) {
+		t.Fatalf("live session %#x delivered no message", idB)
+	}
+	a.SendTickBatch(0, idB, 1, protocol.AppendMove(nil, 1, 0, 0), nil)
+	if sent := a.TakeSent(nil); len(sent) == 0 {
+		t.Fatalf("live session %#x sent nothing", idB)
+	}
+}
+
+// TestShardOverflowSessions admits more sessions on one socket than the shard
+// has fast slots and checks they all work and sweep away cleanly.
+func TestShardOverflowSessions(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	sh := &a.shards[0]
+	const n = shardFastSlots + 4 // 4,100: five overflow the fast slots
+	addrs := make([]Addr, n)
+	ids := make([]uint32, n)
+	for i := range addrs {
+		addr := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(1024 + i)}
+		addrs[i] = addr
+		nonce := uint64(i + 1)
+		a.Inject(0, addr, protocol.AppendConnect(nil, nonce, a.cookie(addr, nonce, a.epoch())))
+	}
+	a.TakeSent(nil)
+
+	sh.mu.RLock()
+	for i := range ids {
+		ids[i] = sh.peers[addrs[i]]
+	}
+	sh.mu.RUnlock()
+	a.DrainInbound(nil) // the CONNECT events
+
+	if got := a.sessionCount(); got != n {
+		t.Fatalf("admitted %d sessions, want %d", got, n)
+	}
+	overflow := 0
+	for i, id := range ids {
+		if id == 0 {
+			t.Fatalf("session %d got no ID", i)
+		}
+		if _, ok := fastSlot(id); !ok {
+			overflow++
+		}
+	}
+	if overflow != n-(shardFastSlots-1) {
+		t.Fatalf("%d overflow sessions, want %d", overflow, n-(shardFastSlots-1))
+	}
+
+	// Every session, fast or overflow, accepts a datagram.
+	for i := range ids {
+		d, at := protocol.AppendDataHeader(nil, ids[i], 0, 0, 1, 0, 1)
+		d = protocol.AppendRel(d, 1, protocol.AppendEmote(nil, 1))
+		protocol.SetNRel(d, at, 1)
+		a.Inject(0, addrs[i], d)
+	}
+	if evs := a.DrainInbound(nil); len(evs) != n {
+		t.Fatalf("delivered %d events, want %d", len(evs), n)
+	}
+
+	// Idle expiry closes them all and returns every slot.
+	a.Tick(a.clock().Add(IdleTimeout + time.Second))
+	a.DrainInbound(nil)
+	if got := a.sessionCount(); got != 0 {
+		t.Fatalf("%d sessions after sweep, want 0", got)
+	}
+	if got := a.admitted.Load(); got != 0 {
+		t.Fatalf("%d admissions after sweep, want 0", got)
+	}
+	if got := len(sh.free); got != shardFastSlots-1 {
+		t.Fatalf("%d free fast slots after sweep, want %d", got, shardFastSlots-1)
+	}
+	if len(sh.sessions) != 0 || len(sh.peers) != 0 || len(sh.list) != 0 {
+		t.Fatalf("sweep left %d map, %d peers, %d list entries", len(sh.sessions), len(sh.peers), len(sh.list))
+	}
+	for i := range sh.fast {
+		if s := sh.fast[i].Load(); s != nil {
+			t.Fatalf("fast slot %d still holds %#x", i, s.id)
+		}
+	}
+}
+
+// TestSessionTableConcurrentSteadyAndChurn runs the lock-free RX/TX lookups
+// against join, BYE, drop and the sweep at the same time (run with -race).
+func TestSessionTableConcurrentSteadyAndChurn(t *testing.T) {
+	a := NewInMemoryAdapter(2)
+	c := newTestClient(a, addrA, 1)
+	c.hello(t)
+	c.connect(t)
+	sid := c.session
+	a.DrainInbound(nil)
+
+	gridRec := protocol.AppendStateRecord(nil, sid, 0, 0, 0)
+	idx := []uint32{0}
+	ack, _ := protocol.AppendDataHeader(nil, sid, 0, 0, 1, 0, 0)
+	now := a.clock()
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			a.SendTickState(0, sid, 1, nil, StateView{GridRec: gridRec, Idx: idx})
+			a.TakeSent(nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			a.Inject(0, addrA, ack)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		sh := &a.shards[1]
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			addr := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(50000 + i%1000)}
+			nonce := uint64(i + 1)
+			a.Inject(1, addr, protocol.AppendConnect(nil, nonce, a.cookie(addr, nonce, a.epoch())))
+			a.TakeSent(nil)
+			a.core.tick(now)
+			sh.mu.RLock()
+			id := sh.peers[addr]
+			sh.mu.RUnlock()
+			if i%2 == 0 {
+				a.DropSession(id)
+			} else {
+				a.Inject(1, addr, protocol.AppendBye(nil, id))
+			}
+		}
+	}()
+	for i := 0; i < 2000; i++ {
+		runtime.Gosched()
+	}
+	close(stop)
+	wg.Wait()
+	a.DrainInbound(nil)
+	if a.shards[sessionSock(sid)].lookup(sid) == nil {
+		t.Fatalf("steady session %#x was lost", sid)
 	}
 }

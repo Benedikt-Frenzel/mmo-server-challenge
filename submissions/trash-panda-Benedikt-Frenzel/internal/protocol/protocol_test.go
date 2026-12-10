@@ -252,6 +252,37 @@ func TestAppendStateGridGathersIndexes(t *testing.T) {
 	}
 }
 
+// TestAppendStateGridPreSized checks that a destination with room for the whole
+// frame is never reallocated, while a nil or small one grows to the same bytes.
+func TestAppendStateGridPreSized(t *testing.T) {
+	recs := make([]byte, 200*StateRecordSize)
+	for i := range recs {
+		recs[i] = byte(i)
+	}
+	idx := make([]uint32, 200)
+	for i := range idx {
+		idx[i] = uint32(i)
+	}
+
+	buf := make([]byte, 0, len(recs)+32)
+	base := &buf[:1][0]
+	got := AppendStateGrid(buf, 3, recs, idx)
+	if &got[0] != base {
+		t.Fatal("pre-sized destination was reallocated")
+	}
+	if want := AppendStateGrid(nil, 3, recs, idx); !bytes.Equal(got, want) {
+		t.Fatal("pre-sized and grown destinations differ")
+	}
+	if want := AppendStateGrid(make([]byte, 0, 8), 3, recs, idx); !bytes.Equal(got, want) {
+		t.Fatal("small destination grew to different bytes")
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		_ = AppendStateGrid(buf, 3, recs, idx)
+	}); n != 0 {
+		t.Fatalf("pre-sized AppendStateGrid allocates %v times", n)
+	}
+}
+
 func TestDecodeClientFrame(t *testing.T) {
 	accepted := [][]byte{
 		AppendHelloFrame(nil, "bob"),
