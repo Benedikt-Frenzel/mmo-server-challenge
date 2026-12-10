@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"math"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -1736,6 +1737,273 @@ func testFanoutSocketOwnership(t *testing.T, workers int) {
 			}
 		}
 		tx.mu.Unlock()
+	}
+}
+
+// quietTransport swallows fused STATE sends so the differential test can call
+// fanPlayer directly without touching the session layer.
+type quietTransport struct{ *transport.InMemoryAdapter }
+
+func (quietTransport) SendTickState(int, uint32, uint32, []byte, transport.StateView) {}
+
+// referenceFanPlayer is the pre-split row walk kept as the differential oracle:
+// one loop over [a, b) with a per-entry distance test and interior check.
+func referenceFanPlayer(e *Engine, w *fanWorker, v int32) {
+	vx, vy := e.x[v], e.y[v]
+	tick := e.tick
+	prev := e.vis[v]
+	w.idx = w.idx[:0]
+	w.next = w.next[:0]
+	w.leaves = w.leaves[:0]
+
+	w.gen += 2
+	if w.gen >= 1<<32 {
+		clear(w.stamp)
+		w.gen = 2
+	}
+	was, kept := w.gen<<32, (w.gen+1)<<32
+	for _, p := range prev {
+		w.stamp[uint32(p)] = was | uint64(uint32(p>>32))
+	}
+
+	full := (tick+e.id[v])%farEvery == 0
+	scan, scan2 := float32(nearRadius), float32(nearRadius2)
+	fastR2 := float32(nearRadius2)
+	if full {
+		scan, scan2 = float32(aoiKeep), float32(aoiKeep2)
+		fastR2 = float32(aoiRadius2)
+	}
+
+	keptN := 0
+	g := &e.grid
+	rowLo := cellAxis(vy - scan - 0.01)
+	rowHi := cellAxis(vy + scan + 0.01)
+	half := float32(terrain.CellSize) / 2
+	for gy := rowLo; gy <= rowHi; gy++ {
+		top := float32(gy) * terrain.CellSize
+		bot := top + terrain.CellSize
+		var ddy float32
+		if vy < top {
+			ddy = top - vy
+		} else if vy > bot {
+			ddy = vy - bot
+		}
+		if ddy > scan {
+			continue
+		}
+		wdt := float32(math.Sqrt(float64(scan2-ddy*ddy))) + 0.01
+		x0 := cellAxis(vx - wdt)
+		x1 := cellAxis(vx + wdt)
+		row := gy * terrain.Grid
+		a := g.start[row+x0]
+		b := g.start[row+x1+1]
+		if a == b {
+			continue
+		}
+		var ia, ib uint32
+		fy := vy - (top + half)
+		if fy < 0 {
+			fy = -fy
+		}
+		fy += half
+		if fy*fy <= fastR2 {
+			if m := float32(math.Sqrt(float64(fastR2-fy*fy))) - 0.05; m >= 0 {
+				lo := max(int(math.Ceil(float64((vx-m)/terrain.CellSize))), x0)
+				hi := min(int(math.Floor(float64((vx+m)/terrain.CellSize)))-1, x1)
+				if lo <= hi {
+					ia = g.start[row+lo]
+					ib = g.start[row+hi+1]
+				}
+			}
+		}
+		slots := g.slot[a:b]
+		pxs := g.px[a:b]
+		pys := g.py[a:b]
+		gids := g.gid[a:b]
+		for k := range slots {
+			s := int32(slots[k])
+			if s == v {
+				continue
+			}
+			pos := a + uint32(k)
+			var d2 float32
+			if pos < ia || pos >= ib {
+				ddx := pxs[k] - vx
+				dey := pys[k] - vy
+				d2 = ddx*ddx + dey*dey
+				if d2 > scan2 {
+					continue
+				}
+			}
+			id := gids[k]
+			if w.stamp[s] != was|uint64(id) {
+				if d2 > aoiRadius2 {
+					continue
+				}
+				e.rel[v] = protocol.AppendInfo(e.rel[v], id, e.names[s])
+				w.idx = append(w.idx, pos)
+				w.stamp[s] = kept | uint64(id)
+				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
+				continue
+			}
+			if full {
+				w.stamp[s] = kept | uint64(id)
+				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
+				w.idx = append(w.idx, pos)
+				keptN++
+			} else {
+				w.idx = append(w.idx, pos)
+			}
+		}
+	}
+
+	if !full {
+		e.vis[v] = append(e.vis[v], w.next...)
+	} else {
+		if keptN != len(prev) {
+			for _, p := range prev {
+				if w.stamp[uint32(p)] != kept|uint64(uint32(p>>32)) {
+					w.leaves = append(w.leaves, uint32(p>>32))
+				}
+			}
+		}
+		for off := 0; off < len(w.leaves); off += leaveChunk {
+			end := min(off+leaveChunk, len(w.leaves))
+			e.rel[v] = protocol.AppendLeave(e.rel[v], tick, w.leaves[off:end])
+		}
+		e.vis[v] = append(e.vis[v][:0], w.next...)
+	}
+}
+
+// TestFanPlayerSplitScanMatchesReference drives the split row scan and the old
+// unsplit one over the same dense crowd and boundary points, on both the full
+// cycle and off-cycle ticks, and requires identical INFO, STATE and LEAVE.
+func TestFanPlayerSplitScanMatchesReference(t *testing.T) {
+	h := newHarnessN(t, 1, 96)
+	defer h.e.Close()
+	e := h.e
+	e.tx = quietTransport{h.a}
+	const n = 48
+	for i := 0; i < n; i++ {
+		h.join(h.addClient())
+	}
+	if len(e.active) != n {
+		t.Fatalf("joined %d players, want %d", len(e.active), n)
+	}
+
+	// Boundary distances (50, 150, 151), cell edges at multiples of 25, and a
+	// dense 8x5 crowd so every row has interior and fringe entries.
+	offsets := [][2]float32{
+		{50, 0}, {0, 50}, {150, 0}, {0, 150}, {150.5, 0}, {0, 150.5},
+		{151, 0}, {0, 151}, {151.5, 0}, {0, 151.5}, {149.9, 0}, {0, 149.9},
+		{25, 0}, {0, 25}, {12.5, 12.5}, {-25, 0}, {0, -25}, {-50, 0},
+		{150, 150}, {-150, -150}, {100, 100}, {151, 151}, {149, 149},
+	}
+	for i := 0; i < n; i++ {
+		s := e.active[i]
+		if i == 0 {
+			e.x[s], e.y[s] = 2000, 2000 // exactly on a cell boundary
+			continue
+		}
+		if i <= len(offsets) {
+			o := offsets[i-1]
+			e.x[s], e.y[s] = 2000+o[0], 2000+o[1]
+			continue
+		}
+		k := i - len(offsets) - 1
+		e.x[s] = 2000 - 40 + float32(k%8)*10
+		e.y[s] = 2000 - 25 + float32(k/8)*10
+	}
+	e.grid.build(e)
+
+	// Every viewer starts from a mix of seen and unseen players so the run hits
+	// INFO (unseen entry), retained far-ring entries and LEAVE.
+	bases := make(map[int32][]uint64, n)
+	for _, v := range e.active {
+		base := make([]uint64, 0, n)
+		for i, s := range e.active {
+			if s == v || i%3 == 0 {
+				continue
+			}
+			base = append(base, uint64(e.id[s])<<32|uint64(uint32(s)))
+		}
+		bases[v] = base
+	}
+
+	newW := &fanWorker{
+		id: 0, stamp: make([]uint64, e.cfg.MaxPlayers),
+		idx: make([]uint32, 0, n), next: make([]uint64, 0, n),
+		leaves: make([]uint32, 0, n),
+	}
+	refW := &fanWorker{
+		id: 0, stamp: make([]uint64, e.cfg.MaxPlayers),
+		idx: make([]uint32, 0, n), next: make([]uint64, 0, n),
+		leaves: make([]uint32, 0, n),
+	}
+	run := func(w *fanWorker, v int32, reference bool) (rel []byte, vis []uint64, idx []uint32) {
+		base := bases[v]
+		e.vis[v] = append(e.vis[v][:0], base...)
+		e.rel[v] = e.rel[v][:0]
+		w.gen, w.idx, w.next, w.leaves = 0, w.idx[:0], w.next[:0], w.leaves[:0]
+		clear(w.stamp)
+		if reference {
+			referenceFanPlayer(e, w, v)
+		} else {
+			e.fanPlayer(w, v)
+		}
+		return append([]byte(nil), e.rel[v]...), append([]uint64(nil), e.vis[v]...), append([]uint32(nil), w.idx...)
+	}
+
+	viewers := []int32{e.active[0], e.active[1], e.active[2], e.active[len(e.active)-1]}
+	for _, tick := range []uint32{0, 1, 2, 3} {
+		e.tick = tick
+		for _, v := range viewers {
+			relNew, visNew, idxNew := run(newW, v, false)
+			relRef, visRef, idxRef := run(refW, v, true)
+			if !bytes.Equal(relNew, relRef) {
+				t.Fatalf("tick %d slot %d: rel frames differ\nnew %x\nref %x", tick, v, relNew, relRef)
+			}
+			if !slices.Equal(visNew, visRef) {
+				t.Fatalf("tick %d slot %d: visible set differs\nnew %v\nref %v", tick, v, visNew, visRef)
+			}
+			if !slices.Equal(idxNew, idxRef) {
+				t.Fatalf("tick %d slot %d: STATE indexes differ\nnew %v\nref %v", tick, v, idxNew, idxRef)
+			}
+		}
+	}
+}
+
+type bindTransport struct {
+	*transport.InMemoryAdapter
+	mu    sync.Mutex
+	binds map[int]int
+}
+
+func (tx *bindTransport) BindWorkerThread(worker int) {
+	tx.mu.Lock()
+	tx.binds[worker]++
+	tx.mu.Unlock()
+}
+
+// TestFanLoopBindsWorkerThreads checks every fan goroutine binds its own OS
+// thread exactly once, even across many ticks.
+func TestFanLoopBindsWorkerThreads(t *testing.T) {
+	const workers = 4
+	h := newHarnessWorkers(t, workers)
+	defer h.e.Close()
+	tx := &bindTransport{InMemoryAdapter: h.a, binds: make(map[int]int)}
+	h.e.tx = tx
+	c := h.addClient()
+	h.join(c)
+	for i := 0; i < 3; i++ {
+		h.step()
+	}
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	for w := 0; w < workers; w++ {
+		if got := tx.binds[w]; got != 1 {
+			t.Fatalf("worker %d bound %d times, want 1", w, got)
+		}
 	}
 }
 
