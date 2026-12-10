@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"fmt"
 	"reflect"
 	"testing"
 	"time"
@@ -1027,6 +1028,100 @@ func TestLargeReliableBurstKeepsTickEnd(t *testing.T) {
 	if len(next) != 2 || next[0] != 253 || next[1] != 254 {
 		t.Fatalf("next tick reliable seqs = %v, want [253 254]", next)
 	}
+}
+
+// stateGridEquiv runs one tick through the reference (AppendStateGrid +
+// SendTickBatch) and the fused path (SendTickState) on identical fresh
+// adapters and compares every datagram byte for byte. It returns the fused
+// datagrams.
+func stateGridEquiv(t *testing.T, pad bool, rel []byte, gridRec []byte, idx []uint32, tickEnd []byte, tick uint32) [][]byte {
+	t.Helper()
+	build := func() (*InMemoryAdapter, *testClient) {
+		a := NewInMemoryAdapter(1)
+		a.core.padSegs.Store(pad)
+		c := newTestClient(a, addrA, 1)
+		c.hello(t)
+		c.connect(t)
+		a.DrainInbound(nil)
+		return a, c
+	}
+	ra, rc := build()
+	var unrel []byte
+	for i := 0; i < len(idx); i += 105 {
+		unrel = protocol.AppendStateGrid(unrel, tick, gridRec, idx[i:min(i+105, len(idx))])
+	}
+	unrel = append(unrel, tickEnd...)
+	ra.SendTickBatch(0, rc.session, tick, rel, unrel)
+	want := takeOwned(ra)
+
+	fa, fc := build()
+	fa.SendTickState(0, fc.session, tick, rel, StateView{GridRec: gridRec, Idx: idx, TickEnd: tickEnd})
+	got := takeOwned(fa)
+
+	if len(got) != len(want) {
+		t.Fatalf("fused path sent %d datagrams, reference %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("datagram %d differs\n got %x\nwant %x", i, got[i], want[i])
+		}
+	}
+	return got
+}
+
+func gridRecords(n int) []byte {
+	recs := make([]byte, 0, n*protocol.StateRecordSize)
+	for i := 0; i < n; i++ {
+		recs = protocol.AppendStateRecord(recs, uint32(i+1), float32(i), float32(i), 0)
+	}
+	return recs
+}
+
+func gridIdx(n int) []uint32 {
+	idx := make([]uint32, n)
+	for i := range idx {
+		idx[i] = uint32(i)
+	}
+	return idx
+}
+
+// TestSendTickStateByteIdentical pins the fused path to the reference: gathering
+// grid STATE records straight into the packed datagrams must emit exactly the
+// bytes AppendStateGrid + SendTickBatch do.
+func TestSendTickStateByteIdentical(t *testing.T) {
+	const tick = uint32(7)
+	tickEnd := protocol.AppendTickEnd(nil, tick, 1, 2, 3, 0xA5, 2)
+	for _, n := range []int{0, 1, 105, 210, 500} {
+		for _, pad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("state/%d/pad=%v", n, pad), func(t *testing.T) {
+				stateGridEquiv(t, pad, nil, gridRecords(n), gridIdx(n), tickEnd, tick)
+			})
+		}
+	}
+	t.Run("mixed/105", func(t *testing.T) {
+		got := stateGridEquiv(t, true, protocol.AppendInfo(nil, 99, "panda"),
+			gridRecords(105), gridIdx(105), tickEnd, tick)
+		if len(got) != 2 { // INFO + 103 records, then 2 records + TICK_END
+			t.Fatalf("fused mixed tick took %d datagrams, want 2", len(got))
+		}
+	})
+	t.Run("unsorted", func(t *testing.T) {
+		stateGridEquiv(t, false, nil, gridRecords(4), []uint32{0, 2, 1, 3}, tickEnd, tick)
+	})
+	t.Run("cap", func(t *testing.T) {
+		big := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
+		rel := make([]byte, 0, 253*len(big)+6*16)
+		for i := 0; i < 253; i++ {
+			rel = append(rel, big...)
+		}
+		for i := 0; i < 6; i++ {
+			rel = append(rel, protocol.AppendInfo(nil, uint32(100+i), "panda")...)
+		}
+		got := stateGridEquiv(t, false, rel, gridRecords(105), gridIdx(105), tickEnd, tick)
+		if len(got) != maxSegs {
+			t.Fatalf("fused capped tick took %d datagrams, want %d", len(got), maxSegs)
+		}
+	})
 }
 
 func TestDropSession(t *testing.T) {

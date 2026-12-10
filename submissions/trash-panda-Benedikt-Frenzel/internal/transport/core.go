@@ -676,6 +676,17 @@ func (c *core) resetScratch(w int) {
 // SendTickBatch queues a session's reliable frames, then packs this tick's
 // snapshot into datagrams and emits them through the worker's send batch.
 func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte) {
+	c.sendTick(workerID, sessionID, tick, rel, unreliable, nil)
+}
+
+// SendTickState is SendTickBatch for a pre-packed grid view: the STATE records
+// are gathered straight into the packed datagrams, with no intermediate
+// snapshot buffer and no second copy.
+func (c *core) SendTickState(workerID int, sessionID uint32, tick uint32, rel []byte, state StateView) {
+	c.sendTick(workerID, sessionID, tick, rel, nil, &state)
+}
+
+func (c *core) sendTick(workerID int, sessionID uint32, tick uint32, rel, unreliable []byte, state *StateView) {
 	if workerID < 0 || workerID >= len(c.scratch) {
 		return
 	}
@@ -703,7 +714,7 @@ func (c *core) SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []
 		c.closeSession(s, true) // the client stopped acking
 		return
 	}
-	d, starts := c.pack(workerID, s, tick, unreliable)
+	d, starts := c.pack(workerID, s, tick, unreliable, state)
 	s.mu.Unlock()
 
 	// The socket path runs without s.mu: a slow sendmmsg must not stall the
@@ -724,9 +735,10 @@ var zeroPad [protocol.DGramMax]byte
 
 // pack writes one session's tick into datagrams. Every datagram of the tick
 // shares seg/nseg, with reliable messages first and the unreliable snapshot
-// last, exactly as docs/PROTOCOL.md describes. It runs under s.mu; the caller
-// emits the segments after unlocking.
-func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int32) {
+// last, exactly as docs/PROTOCOL.md describes. A non-nil state gathers the
+// STATE records directly instead of walking an encoded snapshot. It runs under
+// s.mu; the caller emits the segments after unlocking.
+func (c *core) pack(w int, s *session, tick uint32, unrel []byte, state *StateView) ([]byte, []int32) {
 	// Keep the scratch across the tick: emit points its iovecs into it, so it
 	// is only reset once the worker flushes (or SendTickBatch reserves room).
 	d := c.scratch[w]
@@ -739,7 +751,13 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	// Reserve room for the snapshot while leaving room for reliable progress.
 	relLimit := maxSegs
 	if s.outHead < len(s.out) {
-		relLimit = max(1, maxSegs-packSnapshot(unrel, 0, 0, false, nil, nil))
+		n := 0
+		if state != nil {
+			n = packSnapshotState(*state, tick, 0, 0, false, nil, nil)
+		} else {
+			n = packSnapshot(unrel, 0, 0, false, nil, nil)
+		}
+		relLimit = max(1, maxSegs-n)
 	}
 
 	// room is the free space in the datagram being built, not in the whole
@@ -798,13 +816,17 @@ func (c *core) pack(w int, s *session, tick uint32, unrel []byte) ([]byte, []int
 	if len(starts) != 0 {
 		free = room()
 	}
-	packSnapshot(unrel, len(starts), free, deferState, open, func(frame, records []byte) {
-		if records == nil {
-			d = append(d, frame...)
-		} else {
-			d = protocol.AppendState(d, binary.LittleEndian.Uint32(frame[3:]), records)
-		}
-	})
+	if state != nil {
+		packSnapshotState(*state, tick, len(starts), free, deferState, open, &d)
+	} else {
+		packSnapshot(unrel, len(starts), free, deferState, open, func(frame, records []byte) {
+			if records == nil {
+				d = append(d, frame...)
+			} else {
+				d = protocol.AppendState(d, binary.LittleEndian.Uint32(frame[3:]), records)
+			}
+		})
+	}
 
 	if len(starts) > 0 {
 		protocol.SetNRel(d, nrelAt, nrel)
@@ -893,6 +915,69 @@ func packSnapshot(unrel []byte, segs, room int, deferState bool, open func(), em
 			if len(recs) == 0 {
 				break
 			}
+		}
+	}
+	return segs
+}
+
+// packSnapshotState is packSnapshot for a pre-packed grid view: with a nil d it
+// returns the snapshot's segment count, otherwise it gathers the STATE records
+// straight into the packed datagrams. It mirrors packSnapshot's splitting rules
+// so both paths emit identical bytes.
+func packSnapshotState(st StateView, tick uint32, segs, room int, deferState bool, open func(), d *[]byte) int {
+	const payloadMax = protocol.DGramMax - protocol.DataHdr
+	const stateHdr = 9
+	const tickEndSize = 21
+
+	idx := st.Idx
+	if !deferState && len(idx) > 0 {
+		// Whole-record STATE frames are splittable: the first fills whatever
+		// room reliable frames leave in the current segment.
+		for {
+			free := room
+			if segs == maxSegs {
+				free -= tickEndSize
+			}
+			if stateHdr+protocol.StateRecordSize > free {
+				if segs == maxSegs || stateHdr+protocol.StateRecordSize > payloadMax {
+					break
+				}
+				segs++
+				room = payloadMax
+				if open != nil {
+					open()
+				}
+				continue
+			}
+			n := min((free-stateHdr)/protocol.StateRecordSize, len(idx))
+			if d != nil {
+				*d = protocol.AppendStateGrid(*d, tick, st.GridRec, idx[:n])
+			}
+			room -= stateHdr + n*protocol.StateRecordSize
+			idx = idx[n:]
+			if len(idx) == 0 {
+				break
+			}
+		}
+	}
+	if len(st.TickEnd) > 0 {
+		for {
+			free := room
+			if len(st.TickEnd) > free {
+				if segs == maxSegs || len(st.TickEnd) > payloadMax {
+					break
+				}
+				segs++
+				room = payloadMax
+				if open != nil {
+					open()
+				}
+				continue
+			}
+			if d != nil {
+				*d = append(*d, st.TickEnd...)
+			}
+			break
 		}
 	}
 	return segs

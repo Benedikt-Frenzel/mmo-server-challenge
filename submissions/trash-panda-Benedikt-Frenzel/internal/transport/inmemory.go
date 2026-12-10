@@ -28,6 +28,9 @@ type InMemoryAdapter struct {
 
 var _ Transport = (*InMemoryAdapter)(nil)
 
+// The promoted core.SendTickState lets engine tests drive the fused path.
+var _ DirectStateSender = (*InMemoryAdapter)(nil)
+
 // NewInMemoryAdapter builds an adapter with one send batch per worker. The
 // clock starts at the Unix epoch and only Tick moves it.
 func NewInMemoryAdapter(workers int) *InMemoryAdapter {

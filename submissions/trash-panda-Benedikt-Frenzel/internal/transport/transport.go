@@ -78,3 +78,18 @@ type Transport interface {
 	// Tick runs the periodic work (idle timeouts) at the given time.
 	Tick(now time.Time)
 }
+
+// StateView describes pre-packed 13-byte grid STATE records to gather directly
+// into outbound DATA datagrams without an intermediate snapshot buffer.
+type StateView struct {
+	GridRec []byte   // concatenated 13-byte STATE records in grid order
+	Idx     []uint32 // grid indexes visible to this viewer
+	TickEnd []byte   // already-encoded TICK_END frame (must be appended last)
+}
+
+// DirectStateSender is optionally implemented by a Transport that can gather
+// StateView records straight into its packed datagrams. fanPlayer uses it when
+// available and falls back to SendTickBatch otherwise.
+type DirectStateSender interface {
+	SendTickState(workerID int, sessionID, tick uint32, rel []byte, state StateView)
+}

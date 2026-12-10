@@ -1678,7 +1678,7 @@ type fanoutCoverageTransport struct {
 	per     map[uint32]int    // tick -> snapshots sent
 }
 
-func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint32, rel, unrel []byte) {
+func (tx *fanoutCoverageTransport) SendTickState(worker int, session, tick uint32, rel []byte, state transport.StateView) {
 	socket := int(session & 15)
 	if want := socket % tx.workers; worker != want {
 		tx.t.Errorf("tick %d: socket %d sent by worker %d, want %d", tick, socket, worker, want)
@@ -1690,7 +1690,7 @@ func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint3
 	tx.last[session] = tick
 	tx.per[tick]++
 	tx.mu.Unlock()
-	tx.InMemoryAdapter.SendTickBatch(worker, session, tick, rel, unrel)
+	tx.InMemoryAdapter.SendTickState(worker, session, tick, rel, state)
 }
 
 // TestFanoutSocketOwnership checks that each active player gets a single

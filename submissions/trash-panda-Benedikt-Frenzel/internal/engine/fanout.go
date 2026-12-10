@@ -11,15 +11,16 @@ import (
 // fanWorker is one goroutine of the fixed fan-out pool, with its own scratch
 // so workers never share writable memory.
 type fanWorker struct {
-	id     int
-	start  chan struct{}
-	slots  []int32  // this tick's active players, pre-partitioned by socket
-	gen    uint64   // stamp generation, bumped by 2 per viewer
-	stamp  []uint64 // per slot: generation | player id, sized MaxPlayers
-	next   []uint64 // players to append to the visible set, packed (id<<32 | slot)
-	leaves []uint32 // ids that left view
-	idx    []uint32 // grid indexes of this viewer's STATE records
-	unrel  []byte   // this viewer's unreliable snapshot
+	id      int
+	start   chan struct{}
+	slots   []int32  // this tick's active players, pre-partitioned by socket
+	gen     uint64   // stamp generation, bumped by 2 per viewer
+	stamp   []uint64 // per slot: generation | player id, sized MaxPlayers
+	next    []uint64 // players to append to the visible set, packed (id<<32 | slot)
+	leaves  []uint32 // ids that left view
+	idx     []uint32 // grid indexes of this viewer's STATE records
+	unrel   []byte   // this viewer's unreliable snapshot
+	tickEnd []byte   // this viewer's encoded TICK_END frame
 }
 
 // fanout runs the pool over the active players and flushes each worker's send
@@ -206,6 +207,12 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		e.vis[v] = append(e.vis[v][:0], w.next...)
 	}
 
+	w.tickEnd = protocol.AppendTickEnd(w.tickEnd[:0], tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
+	if ds, ok := e.tx.(transport.DirectStateSender); ok {
+		ds.SendTickState(w.id, e.session[v], tick, e.rel[v],
+			transport.StateView{GridRec: g.rec, Idx: w.idx, TickEnd: w.tickEnd})
+		return
+	}
 	unrel := w.unrel[:0]
 	idx := w.idx
 	for len(idx) > 0 {
@@ -213,7 +220,7 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		unrel = protocol.AppendStateGrid(unrel, tick, g.rec, idx[:n])
 		idx = idx[n:]
 	}
-	unrel = protocol.AppendTickEnd(unrel, tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
+	unrel = append(unrel, w.tickEnd...)
 	w.unrel = unrel
 	e.tx.SendTickBatch(w.id, e.session[v], tick, e.rel[v], unrel)
 }
