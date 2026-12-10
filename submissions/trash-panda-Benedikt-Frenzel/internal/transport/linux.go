@@ -60,8 +60,6 @@ type linuxWorker struct {
 	// ring is nil when io_uring is unavailable or disabled for tests; the
 	// worker then uses sendmmsg exactly as before.
 	ring *txRing
-	// issuerTried records that bindIssuer already ran (or was disabled).
-	issuerTried bool
 }
 
 // anyOpen reports that some socket batch still has a GSO train open.

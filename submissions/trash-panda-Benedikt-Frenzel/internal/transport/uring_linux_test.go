@@ -597,9 +597,6 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			a := NewLinuxUDPAdapter(1)
 			a.fds[0] = fds[0]
 			a.initRings()
-			// The probe and the batch run on different goroutines, so keep the
-			// multi-thread-safe default ring instead of a single-issuer upgrade.
-			a.workers[0].issuerTried = true
 			defer a.Close()
 			requireRing(t, a)
 			if mode.direct {
@@ -1211,7 +1208,6 @@ func TestLinuxUringIntactTrainAtCap(t *testing.T) {
 	a.gso.Store(true)
 	a.stickyGSO.Store(true)
 	a.directSend.Store(true)
-	a.workers[0].issuerTried = true // keep the mock ring; do not upgrade it
 	b := &a.workers[0].batches[0]
 
 	const entries = 1024
@@ -1743,8 +1739,6 @@ func TestLinuxUringCrossPortMidTickFlush(t *testing.T) {
 	}
 	defer a.Close()
 	requireRing(t, a)
-	// Keep the ring we wrap below instead of upgrading to a fresh one.
-	a.workers[0].issuerTried = true
 	r := a.workers[0].ring
 	realEnter := r.enter
 	enters := 0

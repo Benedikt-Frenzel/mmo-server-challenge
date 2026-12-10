@@ -473,7 +473,6 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 // chunks no larger than the ring. Batches stay queued until every chunk has
 // completed, so the scratch and msghdrs outlive all sends.
 func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
-	a.bindIssuer(w)
 	ws := &a.workers[w]
 	r := ws.ring
 	if r == nil {
@@ -513,7 +512,6 @@ func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
 // path: the rest of the worker's scratch must stay untouched until
 // FlushWorker, so only this batch is queued. The caller resets the batch.
 func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
-	a.bindIssuer(w)
 	b := &a.workers[w].batches[sock]
 	direct := a.directSend.Load() && a.stickyGSO.Load()
 	r := a.workers[w].ring
@@ -527,20 +525,6 @@ func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
 		a.ringEnter(w, uint32(b.n))
 		runtime.KeepAlive(a)
 	}
-}
-
-// bindIssuer upgrades worker w's ring once, on the OS thread of the goroutine
-// that is about to submit, to SINGLE_ISSUER/DEFER_TASKRUN. It is the in-tree
-// stand-in for an explicit BindWorkerThread call from the fan-out goroutine,
-// which owns this worker's sends for the life of the process.
-func (a *LinuxUDPAdapter) bindIssuer(w int) {
-	ws := &a.workers[w]
-	if ws.ring == nil || ws.ring.singleIssuer || ws.issuerTried {
-		return
-	}
-	ws.issuerTried = true
-	runtime.LockOSThread()
-	a.BindWorkerThread(w)
 }
 
 // BindWorkerThread moves worker w to a SINGLE_ISSUER | DEFER_TASKRUN ring
