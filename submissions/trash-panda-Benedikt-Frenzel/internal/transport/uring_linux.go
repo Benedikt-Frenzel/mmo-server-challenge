@@ -97,10 +97,15 @@ type txRing struct {
 	sqMask         uint32
 	sqArray        []uint32
 	sqes           []ioUringSqe
+	tail           uint32 // local SQ tail; published once per chunk
 
 	cqHead, cqTail *uint32
 	cqMask         uint32
 	cqes           []ioUringCqe
+
+	// enter is the syscall unless a test replaces it. There is no SQPOLL, so
+	// only this goroutine consumes the local tail.
+	enter func(submit, need uint32) unix.Errno
 }
 
 func newTxRing(entries uint32) (*txRing, error) {
@@ -114,6 +119,7 @@ func newTxRing(entries uint32) (*txRing, error) {
 		return nil, errno
 	}
 	r := &txRing{fd: int(fd), entries: p.SqEntries}
+	r.enter = r.sysEnter
 
 	sqSize := int(p.SqOff.Array) + int(p.SqEntries)*4
 	cqSize := int(p.CqOff.Cqes) + int(p.CqEntries)*16
@@ -179,11 +185,11 @@ func (r *txRing) close() {
 }
 
 // push appends one IORING_OP_SENDMSG SQE. The kernel consumes SQEs through the
-// SQ array, which stores the SQE index; the tail store-release makes the entry
-// visible before io_uring_enter.
+// SQ array, which stores the SQE index. The tail is local and published once
+// per chunk by ringEnter, so one chunk costs one store-release, not one per
+// message.
 func (r *txRing) push(fd int32, msg *unix.Msghdr, userData uint64) {
-	tail := atomic.LoadUint32(r.sqTail)
-	idx := tail & r.sqMask
+	idx := r.tail & r.sqMask
 	r.sqes[idx] = ioUringSqe{
 		Opcode:   ioringOpSendmsg,
 		Fd:       fd,
@@ -192,35 +198,80 @@ func (r *txRing) push(fd int32, msg *unix.Msghdr, userData uint64) {
 		UserData: userData,
 	}
 	r.sqArray[idx] = idx
-	atomic.StoreUint32(r.sqTail, tail+1)
+	r.tail++
 }
 
-// ringEnter submits the queued SQEs and waits until `want` completions have
-// been handed to handleCQE. It retries on EINTR, which is the only error a
-// valid ring returns here.
+// publish makes every SQE pushed since the last chunk visible to the kernel.
+func (r *txRing) publish() { atomic.StoreUint32(r.sqTail, r.tail) }
+
+func (r *txRing) sysEnter(submit, need uint32) unix.Errno {
+	_, _, errno := unix.Syscall6(unix.SYS_IO_URING_ENTER,
+		uintptr(r.fd), uintptr(submit), uintptr(need),
+		uintptr(ioringEnterGetEvents), 0, 0)
+	return errno
+}
+
+// ringEnter submits this chunk's SQEs and waits until every pushed message has
+// completed. EINTR, EAGAIN and ENOMEM are retried: the kernel may have consumed
+// some SQEs before those, so each retry resubmits only tail - sqHead and asks
+// for the completions still missing. Any other error abandons the unconsumed
+// SQEs, so a later chunk's msghdrs can never be overwritten under the kernel.
 func (a *LinuxUDPAdapter) ringEnter(w int, want uint32) {
 	r := a.workers[w].ring
+	r.publish()
 	for reaped := uint32(0); reaped < want; {
-		submit := atomic.LoadUint32(r.sqTail) - atomic.LoadUint32(r.sqHead)
-		_, _, errno := unix.Syscall6(unix.SYS_IO_URING_ENTER,
-			uintptr(r.fd), uintptr(submit), uintptr(want-reaped),
-			uintptr(ioringEnterGetEvents), 0, 0)
+		submit := r.tail - atomic.LoadUint32(r.sqHead)
+		need := want - reaped
+		errno := r.enter(submit, need)
 		switch errno {
-		case 0, unix.EINTR:
+		// EWOULDBLOCK is EAGAIN on Linux.
+		case 0, unix.EINTR, unix.EAGAIN, unix.ENOMEM:
+			// Retry after reaping whatever has already completed.
 		default:
-			// A live ring cannot fail with the arguments above; do not spin
-			// on a dead fd.
+			a.reapCQEs(w)
+			a.abandonSQEs(w)
 			return
 		}
-		head := atomic.LoadUint32(r.cqHead)
-		tail := atomic.LoadUint32(r.cqTail)
-		for head != tail {
-			a.handleCQE(w, &r.cqes[head&r.cqMask])
-			head++
-			reaped++
-		}
-		atomic.StoreUint32(r.cqHead, head)
+		reaped += a.reapCQEs(w)
 	}
+}
+
+// reapCQEs hands every posted completion to handleCQE and returns how many.
+func (a *LinuxUDPAdapter) reapCQEs(w int) uint32 {
+	r := a.workers[w].ring
+	head := atomic.LoadUint32(r.cqHead)
+	tail := atomic.LoadUint32(r.cqTail)
+	var n uint32
+	for head != tail {
+		a.handleCQE(w, &r.cqes[head&r.cqMask])
+		head++
+		n++
+	}
+	atomic.StoreUint32(r.cqHead, head)
+	return n
+}
+
+// abandonSQEs credits the SQEs the kernel never consumed, then rewinds the
+// local tail to the kernel head so they cannot be submitted by a later chunk.
+func (a *LinuxUDPAdapter) abandonSQEs(w int) {
+	r := a.workers[w].ring
+	head := atomic.LoadUint32(r.sqHead)
+	for t := head; t != r.tail; t++ {
+		sqe := &r.sqes[t&r.sqMask]
+		sock := int(sqe.UserData >> 32)
+		i := int(sqe.UserData & 0xffffffff)
+		if sock < 0 || sock >= MaxPorts {
+			continue
+		}
+		b := &a.workers[w].batches[sock]
+		if i < 0 || i >= b.n {
+			continue
+		}
+		b.errs.Add(1)
+		b.dropped.Add(uint64(b.segs[i]))
+	}
+	r.tail = head
+	atomic.StoreUint32(r.sqTail, r.tail)
 }
 
 // handleCQE applies the exact sendMsgs/flushBatch outcome rules to one
@@ -246,8 +297,8 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	if b.gso && (errno == unix.EIO || errno == unix.EINVAL || errno == unix.ENOPROTOOPT) {
 		a.gso.Store(false)
 		a.core.padSegs.Store(false)
-		if a.sendPlain(fd, b, i, i+1) < 1 {
-			b.dropped.Add(uint64(b.segs[i]))
+		if sent := a.sendPlain(fd, b, i, i+1); sent < int(b.segs[i]) {
+			b.dropped.Add(uint64(int(b.segs[i]) - sent))
 		}
 		return
 	}
@@ -259,9 +310,10 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 		if sent < 1 && b.gso && b.gsoRejection(err) {
 			a.gso.Store(false)
 			a.core.padSegs.Store(false)
-			sent = a.sendPlain(fd, b, i, i+1)
-		}
-		if sent < 1 {
+			if plain := a.sendPlain(fd, b, i, i+1); plain < int(b.segs[i]) {
+				b.dropped.Add(uint64(int(b.segs[i]) - plain))
+			}
+		} else if sent < 1 {
 			b.dropped.Add(uint64(b.segs[i]))
 		}
 		return

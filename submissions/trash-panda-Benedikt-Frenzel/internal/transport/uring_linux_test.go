@@ -4,9 +4,11 @@ package transport
 
 import (
 	"bytes"
+	"encoding/binary"
 	"net"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -346,6 +348,161 @@ func TestLinuxUringCloseNoFDLeak(t *testing.T) {
 	}
 	if after := openFDs(t); after != before {
 		t.Fatalf("%d fds before, %d after Close", before, after)
+	}
+}
+
+// TestLinuxUringMultiChunkFlush queues 200 plain messages on each of three
+// loopback sockets: 600 > the 512-entry ring, so one FlushWorker must submit a
+// 512 + 88 split and deliver every datagram byte for byte.
+func TestLinuxUringMultiChunkFlush(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+
+	const sockets, perSock, msgLen = 3, 200, 32
+	conns := [sockets]*net.UDPConn{}
+	for s := range conns {
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(s)})
+		if err != nil {
+			t.Fatalf("DialUDP %d: %v", s, err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conns[s] = conn
+	}
+
+	// One stable buffer per message, like the pack scratch, so the queued
+	// iovecs keep their own bytes until FlushWorker.
+	msgs := make([]byte, sockets*perSock*msgLen)
+	for s := 0; s < sockets; s++ {
+		to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conns[s].LocalAddr().(*net.UDPAddr).Port)}
+		for i := 0; i < perSock; i++ {
+			m := msgs[(s*perSock+i)*msgLen:][:msgLen]
+			m[0] = 0x7f // not KindData: emit never merges these into a train
+			binary.LittleEndian.PutUint32(m[1:], uint32(i))
+			m[5] = byte(s)
+			for k := 6; k < msgLen; k++ {
+				m[k] = byte(i*7 + k)
+			}
+			a.emit(0, s, to, m)
+		}
+		if n := a.workers[0].batches[s].n; n != perSock {
+			t.Fatalf("socket %d queued %d messages, want %d (mid-tick flush fired?)", s, n, perSock)
+		}
+	}
+	if queued := sockets * perSock; queued <= int(a.workers[0].ring.entries) {
+		t.Fatalf("queued %d messages, want more than the %d-entry ring", queued, a.workers[0].ring.entries)
+	}
+
+	a.FlushWorker(0)
+
+	for s := 0; s < sockets; s++ {
+		got := readWire(t, conns[s], perSock)
+		seen := make([]bool, perSock)
+		for _, d := range got {
+			if len(d) != msgLen || d[0] != 0x7f || d[5] != byte(s) {
+				t.Fatalf("socket %d got %d bytes (%#x, %#x), want a %d-byte socket-%d message",
+					s, len(d), d[0], d[5], msgLen, s)
+			}
+			i := int(binary.LittleEndian.Uint32(d[1:]))
+			if i >= perSock || seen[i] {
+				t.Fatalf("socket %d message index %d (duplicate or out of range)", s, i)
+			}
+			seen[i] = true
+			if want := msgs[(s*perSock+i)*msgLen:][:msgLen]; !bytes.Equal(d, want) {
+				t.Fatalf("socket %d message %d differs", s, i)
+			}
+		}
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestTxRingEnterRetryAndRewind exercises ringEnter's retry loop without the
+// kernel: EINTR after consuming one SQE, then EAGAIN, then a hard EIO on the
+// next chunk. Retries must submit only tail - sqHead, and abandoned SQEs must
+// be credited and rewound out of the ring.
+func TestTxRingEnterRetryAndRewind(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	b := &a.workers[0].batches[0]
+	b.n = 3
+	b.segs[0], b.segs[1], b.segs[2] = 1, 2, 1
+
+	var sqHead, sqTail, cqHead, cqTail uint32
+	r := &txRing{
+		fd:      -1,
+		entries: 8,
+		sqHead:  &sqHead, sqTail: &sqTail, sqMask: 7,
+		sqArray: make([]uint32, 8), sqes: make([]ioUringSqe, 8),
+		cqHead: &cqHead, cqTail: &cqTail, cqMask: 7,
+		cqes: make([]ioUringCqe, 8),
+	}
+	a.workers[0].ring = r
+	for i := 0; i < 3; i++ {
+		r.push(-1, nil, uint64(i))
+	}
+
+	var calls [][2]uint32
+	r.enter = func(submit, need uint32) unix.Errno {
+		calls = append(calls, [2]uint32{submit, need})
+		switch len(calls) {
+		case 1:
+			sqHead = 1 // one SQE consumed before the signal
+			r.cqes[cqTail&r.cqMask] = ioUringCqe{UserData: 0}
+			cqTail++
+			return unix.EINTR
+		case 2:
+			return unix.EAGAIN
+		default:
+			sqHead = 3
+			for i := uint32(1); i < 3; i++ {
+				r.cqes[cqTail&r.cqMask] = ioUringCqe{UserData: uint64(i)}
+				cqTail++
+			}
+			return 0
+		}
+	}
+	a.ringEnter(0, 3)
+
+	want := [][2]uint32{{3, 3}, {2, 2}, {2, 2}}
+	if len(calls) != len(want) {
+		t.Fatalf("io_uring_enter called %d times, want %d: %v", len(calls), len(want), calls)
+	}
+	for i := range want {
+		if calls[i] != want[i] {
+			t.Fatalf("call %d = %v, want %v (submit must shrink to tail-sqHead)", i, calls[i], want[i])
+		}
+	}
+	if sqHead != 3 || cqHead != 3 || r.tail != 3 || atomic.LoadUint32(&sqTail) != 3 {
+		t.Fatalf("after retries: sqHead=%d cqHead=%d tail=%d sqTail=%d, want 3s",
+			sqHead, cqHead, r.tail, atomic.LoadUint32(&sqTail))
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("retries counted (%d, %d), want (0, 0)", dropped, errs)
+	}
+
+	// A genuine failure must drop the two unconsumed SQEs (1 + 2 datagrams)
+	// and rewind the tail to the kernel head.
+	b.segs[0], b.segs[1] = 1, 2
+	r.push(-1, nil, 0)
+	r.push(-1, nil, 1)
+	r.enter = func(submit, need uint32) unix.Errno {
+		calls = append(calls, [2]uint32{submit, need})
+		return unix.EIO
+	}
+	a.ringEnter(0, 2)
+	if r.tail != 3 || atomic.LoadUint32(&sqTail) != 3 {
+		t.Fatalf("hard error left tail=%d sqTail=%d, want 3 (rewound to sqHead)",
+			r.tail, atomic.LoadUint32(&sqTail))
+	}
+	if dropped, errs := a.SendStats(); dropped != 3 || errs != 2 {
+		t.Fatalf("hard-error accounting = (%d dropped, %d errs), want (3, 2)", dropped, errs)
 	}
 }
 
