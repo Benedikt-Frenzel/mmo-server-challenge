@@ -41,9 +41,8 @@ const (
 	useTotalWeight = 1000
 	useCooldown    = 20
 
-	// STATE frames carry one datagram's worth of records (9-byte header), so
-	// the transport never resplits them; LEAVE must stay inside one reliable
-	// message.
+	// Datagram-sized chunks for fallback STATE views that exceed a frame's
+	// length field. LEAVE must stay inside one reliable message.
 	stateFrameRecords = (protocol.DGramMax - protocol.DataHdr - 9) / protocol.StateRecordSize
 	leaveChunk        = 256
 

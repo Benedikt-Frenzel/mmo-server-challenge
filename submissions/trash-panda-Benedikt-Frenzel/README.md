@@ -44,7 +44,7 @@ buttons plus the layer bar.
 
 | Module | Hides | Seam |
 |---|---|---|
-| `internal/transport` | 16 UDP sockets, cookie handshake, reliable lane, `recvmmsg`, per-worker `io_uring` TX (`sendmmsg` fallback), UDP GSO | `Start`, `DrainInbound`, `SendTickBatch` |
+| `internal/transport` | 16 UDP sockets, cookie handshake, reliable lane, `recvmmsg`, per-worker `io_uring` TX (`sendmmsg` fallback), UDP GSO | `Start`, `DrainInbound`, `SendTickState` |
 | `internal/engine` | The 20 Hz single-writer simulation, SoA player state, spatial grid, AOI fan-out | `StepTick(now)` / `Run(ctx)` |
 | `internal/game` | Trash Panda rules: economy, shops, dumpster minigame, splats, chat, heatmap | `OnPlayerJoin`, `OnUseReward`, `HandleExtension`, `OnTick` |
 | `internal/terrain` | 400 × 400 four-layer map, exact `f32` sliding movement, hotspot path | `Load`, `Step`, `Allows`, `HotspotAt` |
@@ -56,22 +56,30 @@ testable on its own (the transport even has an in-memory adapter).
 ## Why it's fast
 
 - **Zero allocations in the tick loop.** Players live in preallocated
-  struct-of-arrays slices; scratch buffers for visible IDs, `LEAVE` and
-  `INFO` are per worker and reused forever, while each player's 13-byte `STATE`
+  struct-of-arrays slices. Workers reuse scratch for visible IDs and `LEAVE`
+  IDs, and each player's 13-byte `STATE`
   record is prebuilt once per tick in grid order (the grid's `rec` array) and
   gathered straight into the zero-copy TX scratch. `BenchmarkEngineTick` reports
   `0 allocs/op`, asserted by `TestGameWiredTickDoesNotAllocate`, and workers diff
   visible sets through a generation-stamped slot array instead of allocating maps.
 - **Encode once, fan out many.** Each player's 13-byte `STATE` record is encoded
-  once per tick, then worker goroutines diff each player's visible set using that slot array:
-  `INFO` before the first `STATE`, `LEAVE` past 151 units (`aoiKeep = 151`).
+  once per tick and `SendTickState` gathers it directly into outgoing datagrams.
+  Active slots are partitioned by socket before the workers run. Workers skip
+  rewriting retention stamps for already-visible players on near-only ticks.
+  The full cycle diffs the visible set. `INFO` precedes the first `STATE` and
+  `LEAVE` uses the 151-unit retention radius.
 - **Counting-sort spatial grid.** 400 × 400 cells, rebuilt each tick in O(players),
   so AOI queries touch only neighbouring cells. Near players get 20 Hz, far ones
   5 Hz, staggered by `(tick + id) % 4`.
-- **Batched syscalls.** `recvmmsg` in, one pure-Go `io_uring` TX ring per fan-out
-  worker out (submitting all 16 sockets per `io_uring_enter`, `sendBatchCap = 256`,
-  with automatic `sendmmsg` fallback and `UDP_SEGMENT` GSO), `MSG_DONTWAIT`-style
-  non-blocking sockets, and `IP_MTU_DISCOVER=DO` to skip IP-id hashing.
+- **Batched syscalls.** Each blocking UDP socket receives with
+  `recvmmsg(MSG_WAITFORONE)` and a 25 ms receive timeout. All sends use
+  `MSG_DONTWAIT`. Each fan-out worker submits its socket batches through one
+  `io_uring` ring, using registered sockets and direct `IORING_OP_SEND` with
+  sticky `UDP_SEGMENT=1400` when supported. Startup logs show active rings
+  (`io_uring`), registered file tables (`fixed`), and the send path
+  (`send=direct|sendmsg|sendmmsg`).
+- **Staggered heatmaps.** The server samples density every 100 ticks and sends
+  the same sample to four slot cohorts over four consecutive ticks.
 - **Static and small.** `CGO_ENABLED=0`, `-ldflags="-s -w"`, and `GOGC=400` /
   `GOMEMLIMIT=12GiB` so the GC trades a little memory for steady 50 ms ticks.
 

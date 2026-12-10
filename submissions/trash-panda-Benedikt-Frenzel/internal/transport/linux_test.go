@@ -180,7 +180,7 @@ func TestLinuxSendBatchBackpressure(t *testing.T) {
 			name = "shutdown"
 		}
 		t.Run(name, func(t *testing.T) {
-			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -192,15 +192,19 @@ func TestLinuxSendBatchBackpressure(t *testing.T) {
 			var buf [1]byte
 			fillers := 0
 			for ; ; fillers++ {
-				if _, err := unix.Write(fds[0], buf[:]); err == unix.EAGAIN {
+				if err := unix.Sendto(fds[0], buf[:], unix.MSG_DONTWAIT, nil); err == unix.EAGAIN {
 					break
 				} else if err != nil {
 					t.Fatal(err)
 				}
 			}
+			// Immediate handshake and BYE sends must also return on a full socket.
+			if err := sendDatagram(fds[0], buf[:], nil); err != unix.EAGAIN {
+				t.Fatalf("immediate send on full socket = %v, want EAGAIN", err)
+			}
 			read := func(want byte) {
 				t.Helper()
-				if _, err := unix.Read(fds[1], buf[:]); err != nil || buf[0] != want {
+				if _, _, err := unix.Recvfrom(fds[1], buf[:], unix.MSG_DONTWAIT); err != nil || buf[0] != want {
 					t.Fatalf("read (%d, %v), want %d", buf[0], err, want)
 				}
 			}

@@ -207,20 +207,25 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 		e.vis[v] = append(e.vis[v][:0], w.next...)
 	}
 
-	w.tickEnd = protocol.AppendTickEnd(w.tickEnd[:0], tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
 	if ds, ok := e.tx.(transport.DirectStateSender); ok {
+		w.tickEnd = protocol.AppendTickEnd(w.tickEnd[:0], tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
 		ds.SendTickState(w.id, e.session[v], tick, e.rel[v],
 			transport.StateView{GridRec: g.rec, Idx: w.idx, TickEnd: w.tickEnd})
 		return
 	}
 	unrel := w.unrel[:0]
 	idx := w.idx
+	// Use a single logical STATE frame when it fits the u16 length field.
+	const maxFrameRecords = (1<<16 - 1 - 7) / protocol.StateRecordSize
+	chunk := len(idx)
+	if chunk > maxFrameRecords {
+		chunk = stateFrameRecords
+	}
 	for len(idx) > 0 {
-		n := min(len(idx), stateFrameRecords)
+		n := min(len(idx), chunk)
 		unrel = protocol.AppendStateGrid(unrel, tick, g.rec, idx[:n])
 		idx = idx[n:]
 	}
-	unrel = append(unrel, w.tickEnd...)
-	w.unrel = unrel
-	e.tx.SendTickBatch(w.id, e.session[v], tick, e.rel[v], unrel)
+	w.unrel = protocol.AppendTickEnd(unrel, tick, e.moveSeq[v], vx, vy, e.flags[v], e.layer[v])
+	e.tx.SendTickBatch(w.id, e.session[v], tick, e.rel[v], w.unrel)
 }

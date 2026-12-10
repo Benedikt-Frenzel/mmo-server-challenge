@@ -212,15 +212,15 @@ func (r *txRing) push(a *LinuxUDPAdapter, sock int, b *txBatch, i int, direct bo
 	sqe := ioUringSqe{
 		Flags:    flags,
 		Fd:       fd,
-		MsgFlags: uint32(unix.MSG_DONTWAIT),
+		MsgFlags: txFlags,
 		UserData: uint64(sock)<<32 | uint64(i),
 	}
 	if direct {
 		sqe.Opcode = ioringOpSend
 		sqe.Addr = uint64(uintptr(unsafe.Pointer(b.iovs[i].Base)))
 		sqe.Len = uint32(b.iovs[i].Len)
-		sqe.Addr2 = uint64(uintptr(unsafe.Pointer(&b.addrs[i])))
-		sqe.AddrLen = uint16(unix.SizeofSockaddrInet4)
+		sqe.Addr2 = uint64(uintptr(unsafe.Pointer(b.msgs[i].Hdr.Name)))
+		sqe.AddrLen = uint16(b.msgs[i].Hdr.Namelen)
 	} else {
 		sqe.Opcode = ioringOpSendmsg
 		sqe.Addr = uint64(uintptr(unsafe.Pointer(&b.msgs[i].Hdr)))

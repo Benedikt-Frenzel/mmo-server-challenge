@@ -29,6 +29,53 @@ func requireRing(t *testing.T, a *LinuxUDPAdapter) {
 	}
 }
 
+func TestLinuxUringSendTickState(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	if !a.directSend.Load() {
+		t.Skip("direct SEND with sticky GSO unavailable")
+	}
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	sid := handshakeLinux(t, conn)
+	const tick = 7
+	recs, idx := gridRecords(150), gridIdx(150)
+	end := protocol.AppendTickEnd(nil, tick, 1, 2, 3, 0, 0)
+	a.SendTickState(0, sid, tick, nil, StateView{GridRec: recs, Idx: idx, TickEnd: end})
+	b := &a.workers[0].batches[0]
+	if b.n != 1 || !b.gso || b.segs[0] != 2 {
+		t.Fatalf("queued %d messages, gso=%t, segments=%d; want one two-segment train", b.n, b.gso, b.segs[0])
+	}
+	a.FlushWorker(0)
+	if !a.directSend.Load() {
+		t.Fatal("direct SEND or GSO was rejected")
+	}
+
+	first, _ := protocol.AppendDataHeader(nil, sid, 1, tick, 1, 0, 2)
+	first = protocol.AppendStateGrid(first, tick, recs, idx[:105])
+	first = append(first, make([]byte, protocol.DGramMax-len(first))...)
+	last, _ := protocol.AppendDataHeader(nil, sid, 1, tick, 1, 1, 2)
+	last = protocol.AppendStateGrid(last, tick, recs, idx[105:])
+	last = append(last, end...)
+	got := readWire(t, conn, 2)
+	for i, want := range [][]byte{first, last} {
+		if !bytes.Equal(got[i], want) {
+			t.Fatalf("STATE/TICK_END datagram %d differs (got %d bytes, want %d)", i, len(got[i]), len(want))
+		}
+	}
+}
+
 // TestTxRingSetup proves io_uring is actually usable on this host: with
 // kernel.io_uring_disabled == 0 a plain ring must map and close cleanly.
 func TestTxRingSetup(t *testing.T) {
@@ -513,19 +560,24 @@ func TestTxRingEnterRetryAndRewind(t *testing.T) {
 	}
 }
 
-// TestLinuxUringBackpressure fills a non-blocking DGRAM socketpair to EAGAIN,
+// TestLinuxUringBackpressure fills a blocking DGRAM socketpair to EAGAIN,
 // then sends 300 messages through both the mid-tick ringSubmit (256) and
 // end-of-tick ringSubmitAll (44) paths. Draining after 150 ms must deliver
 // every datagram once with waits > 0 and zero drops/errors; Stop() must
 // unblock promptly and drop the unsent datagrams cleanly.
 func TestLinuxUringBackpressure(t *testing.T) {
-	for _, shutdown := range []bool{false, true} {
-		name := "resume"
-		if shutdown {
-			name = "shutdown"
-		}
+	for _, mode := range []struct {
+		name             string
+		direct, shutdown bool
+	}{
+		{"sendmsg/resume", false, false},
+		{"sendmsg/shutdown", false, true},
+		{"direct/resume", true, false},
+		{"direct/shutdown", true, true},
+	} {
+		name, shutdown := mode.name, mode.shutdown
 		t.Run(name, func(t *testing.T) {
-			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -537,13 +589,28 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			a.initRings()
 			defer a.Close()
 			requireRing(t, a)
+			if mode.direct {
+				a.stickyGSO.Store(true) // connected socketpair sends plain datagrams
+				a.directSend.Store(true)
+				a.emit(0, 0, addrA, []byte{1})
+				hdr := &a.workers[0].batches[0].msgs[0].Hdr
+				hdr.Name, hdr.Namelen = nil, 0
+				a.FlushWorker(0)
+				if !a.directSend.Load() {
+					t.Skip("direct SEND unavailable")
+				}
+				var probe [1]byte
+				if _, _, err := unix.Recvfrom(fds[1], probe[:], unix.MSG_DONTWAIT); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			const total, msgLen = 300, 1024
 			filler := make([]byte, msgLen)
 			filler[0] = 0xff
 			fillers := 0
 			for ; ; fillers++ {
-				if _, err := unix.Write(fds[0], filler); err == unix.EAGAIN {
+				if err := unix.Sendto(fds[0], filler, unix.MSG_DONTWAIT, nil); err == unix.EAGAIN {
 					break
 				} else if err != nil {
 					t.Fatal(err)
@@ -588,6 +655,9 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			defer func() {
 				a.Stop()
 				<-done
+				if mode.direct && !a.directSend.Load() {
+					t.Error("direct SEND was rejected")
+				}
 			}()
 
 			select {
@@ -622,7 +692,7 @@ func TestLinuxUringBackpressure(t *testing.T) {
 				if time.Now().After(deadline) {
 					t.Fatalf("timed out draining: fillers %d/%d, msgs %d/%d", gotFillers, fillers, gotMsgs, total)
 				}
-				n, err := unix.Read(fds[1], buf)
+				n, _, err := unix.Recvfrom(fds[1], buf, unix.MSG_DONTWAIT)
 				if err == unix.EAGAIN {
 					_, _ = unix.Poll(pfd, 50)
 					continue
@@ -655,7 +725,7 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("sender did not finish after draining")
 			}
-			if n, err := unix.Read(fds[1], buf); err != unix.EAGAIN {
+			if n, _, err := unix.Recvfrom(fds[1], buf, unix.MSG_DONTWAIT); err != unix.EAGAIN {
 				t.Fatalf("extra datagram after drain (%d, %v)", n, err)
 			}
 			if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
@@ -1066,6 +1136,8 @@ func TestLinuxUringFixedDirectSend(t *testing.T) {
 		msgs:  make([]unix.Mmsghdr, 1),
 		segs:  []uint8{1},
 	}
+	b.msgs[0].Hdr.Name = (*byte)(unsafe.Pointer(&b.addrs[0]))
+	b.msgs[0].Hdr.Namelen = unix.SizeofSockaddrInet4
 	r := &txRing{fixedFiles: true, sqMask: 3, sqes: make([]ioUringSqe, 4), sqArray: make([]uint32, 4)}
 	r.push(a, 3, b, 0, true)
 	sqe := r.sqes[0]

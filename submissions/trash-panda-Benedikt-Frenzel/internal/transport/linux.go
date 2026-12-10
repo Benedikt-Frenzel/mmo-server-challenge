@@ -19,6 +19,7 @@ const (
 	sendBatchCap = 256
 	sockBuf      = 32 << 20
 	pollMillis   = 25
+	txFlags      = unix.MSG_DONTWAIT // TX on the blocking receive sockets
 
 	// UDP GSO allows at most 40 segments (and 64 KB) per message.
 	maxGSOSegs = 40
@@ -233,7 +234,11 @@ func (a *LinuxUDPAdapter) send(sock int, to Addr, d []byte) {
 		return
 	}
 	sa := &unix.SockaddrInet4{Port: int(to.Port), Addr: to.IP}
-	_ = unix.Sendto(a.fds[sock], d, unix.MSG_DONTWAIT, sa)
+	_ = sendDatagram(a.fds[sock], d, sa)
+}
+
+func sendDatagram(fd int, d []byte, to unix.Sockaddr) error {
+	return unix.Sendto(fd, d, txFlags, to)
 }
 
 // emit queues a tick datagram that already lives in the worker's pack scratch.
@@ -588,7 +593,7 @@ func recvmmsg(fd int, msgs []unix.Mmsghdr, flags int) (int, error) {
 // blocking for recvmmsg, so TX must stay non-blocking explicitly.
 func sendmmsg(fd int, msgs []unix.Mmsghdr) (int, error) {
 	r, _, errno := unix.Syscall6(unix.SYS_SENDMMSG, uintptr(fd),
-		uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)), uintptr(unix.MSG_DONTWAIT), 0, 0)
+		uintptr(unsafe.Pointer(&msgs[0])), uintptr(len(msgs)), txFlags, 0, 0)
 	if errno != 0 {
 		return int(r), errno
 	}

@@ -319,8 +319,8 @@ func AppendState(dst []byte, tick uint32, records []byte) []byte {
 }
 
 // AppendStateGrid appends a STATE frame gathering the 13-byte records at the
-// given grid indexes, in order. dst grows at most once; the caller keeps the
-// frame within one datagram. Consecutive indexes are copied as one run.
+// given grid indexes, in order. dst grows at most once. The caller keeps the
+// frame within the u16 length field. Consecutive indexes are copied as one run.
 func AppendStateGrid(dst []byte, tick uint32, records []byte, idx []uint32) []byte {
 	dst, at := begin(dst, OpState)
 	dst = appendU32(dst, tick)

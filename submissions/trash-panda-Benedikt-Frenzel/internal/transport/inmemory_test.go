@@ -1047,8 +1047,8 @@ func stateGridEquiv(t *testing.T, pad bool, rel []byte, gridRec []byte, idx []ui
 	}
 	ra, rc := build()
 	var unrel []byte
-	for i := 0; i < len(idx); i += 105 {
-		unrel = protocol.AppendStateGrid(unrel, tick, gridRec, idx[i:min(i+105, len(idx))])
+	if len(idx) != 0 {
+		unrel = protocol.AppendStateGrid(unrel, tick, gridRec, idx)
 	}
 	unrel = append(unrel, tickEnd...)
 	ra.SendTickBatch(0, rc.session, tick, rel, unrel)
@@ -1105,6 +1105,25 @@ func TestSendTickStateByteIdentical(t *testing.T) {
 			t.Fatalf("fused mixed tick took %d datagrams, want 2", len(got))
 		}
 	})
+	info := protocol.AppendInfo(nil, 99, "panda")
+	// Two reliable bodies and their headers leave exactly 42 bytes for STATE.
+	rel := protocol.AppendFrame(nil, protocol.ExtShopBuy, make([]byte, 1290))
+	rel = protocol.AppendFrame(rel, protocol.ExtShopBuy, make([]byte, 29))
+	for _, tc := range []struct {
+		name string
+		n    int
+		rel  []byte
+	}{
+		{"info/106", 106, info},
+		{"info/210", 210, info},
+		{"room42/210", 210, rel},
+	} {
+		for _, pad := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/pad=%v", tc.name, pad), func(t *testing.T) {
+				stateGridEquiv(t, pad, tc.rel, gridRecords(tc.n), gridIdx(tc.n), tickEnd, tick)
+			})
+		}
+	}
 	t.Run("unsorted", func(t *testing.T) {
 		stateGridEquiv(t, false, nil, gridRecords(4), []uint32{0, 2, 1, 3}, tickEnd, tick)
 	})
@@ -1353,5 +1372,37 @@ func TestSessionListSwapRemoveAndSweep(t *testing.T) {
 	sh.mu.RUnlock()
 	if !alive {
 		t.Fatal("the recently active session was swept")
+	}
+}
+
+func TestSessionListConcurrentJoinLeaveAndSweep(t *testing.T) {
+	a := NewInMemoryAdapter(1)
+	sweepTime := a.clock().Add(IdleTimeout + time.Second)
+	sh := &a.shards[0]
+	start, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 256 {
+			a.core.tick(sweepTime)
+		}
+	}()
+	close(start)
+	for nonce := uint64(0); nonce < 256; nonce++ {
+		addr := [2]Addr{addrA, addrB}[nonce%2]
+		a.onDatagram(0, addr, protocol.AppendConnect(nil, nonce, a.cookie(addr, nonce, a.epoch())))
+		if nonce%3 == 0 {
+			sh.mu.RLock()
+			id := sh.peers[addr]
+			sh.mu.RUnlock()
+			a.DropSession(id)
+		}
+	}
+	<-done
+	checkShardList(t, sh)
+	a.core.tick(sweepTime)
+	checkShardList(t, sh)
+	if n := a.admitted.Load(); n != 0 {
+		t.Fatalf("%d admissions remain after sweep", n)
 	}
 }

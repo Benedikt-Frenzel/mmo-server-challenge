@@ -63,11 +63,12 @@ The server is structured into **five deep modules** separated by clean **seams**
 - **Seam:** Stateless byte codec; 100% unit-testable with golden byte fixtures and fuzz tests.
 
 ### Module 3: `transport` (`internal/transport`)
-- **Responsibility:** Owns the 16 UDP sockets (`PORT..PORT+15`), stateless cookie handshake (`HELLO` → `CHALLENGE` → `CONNECT` → `ACCEPT`), per-session reliable lane (ordering, ack tracking, 5-tick resend, 512 KB backlog drop), 5-second idle timeout, and batched Linux `recvmmsg` + per-worker `io_uring` TX (`sendBatchCap = 256`, `sendmmsg` fallback) with `UDP_SEGMENT` GSO.
+- **Responsibility:** Owns the 16 UDP sockets (`PORT..PORT+15`), stateless cookie handshake (`HELLO` → `CHALLENGE` → `CONNECT` → `ACCEPT`), per-session reliable lane (ordering, ack tracking, 5-tick resend, 512 KB backlog drop), and a dense session list per socket for the 5-second idle sweep.
+- **Linux I/O:** Receives with blocking `recvmmsg(MSG_WAITFORONE)` and a 25 ms socket timeout, and sends with `MSG_DONTWAIT`. Each worker has an `io_uring` ring (`sendBatchCap = 256`) with fixed-file sockets when registration succeeds. Direct `IORING_OP_SEND` supplies the destination in `addr2` and uses sticky `UDP_SEGMENT=1400` to split datagram trains. This addressed SEND requires Linux 6.2 or newer. The other send paths use `IORING_OP_SENDMSG` or `sendmmsg`. Startup reports the ring count, fixed-file count, and selected send mode.
 - **Interface (Seam):**
-  - `Start(basePort int, onEvent func(InboundEvent)) error`
-  - `DrainInbound(dst []InboundEvent) []InboundEvent` (lock-free or sharded ring-buffer drain called once per tick)
-  - `SendTickBatch(workerID int, sessionID uint32, tick uint32, rel []byte, unreliable []byte)` + `FlushWorker(workerID int)`
+  - `Start(basePort int) error` / `Close() error`
+  - `Tick(now time.Time)` / `DrainInbound(dst []InboundEvent) []InboundEvent` (sharded inbound queue drain)
+  - `SendTickState(workerID int, sessionID, tick uint32, rel []byte, state StateView)` on both shipped adapters via `DirectStateSender`, followed by `FlushWorker(workerID int)`. The transport gathers grid records directly into DATA datagrams.
   - `DropSession(sessionID uint32)`
 - **Adapters at this seam:**
   1. `LinuxUDPAdapter` (`recvmmsg` + per-worker `io_uring` TX with `sendmmsg` fallback on 16 sockets, production)
@@ -81,8 +82,8 @@ The server is structured into **five deep modules** separated by clean **seams**
 - **Performance invariants:**
   - **0 heap allocations per tick** in steady state (`AllocsPerRun == 0` verified by Go benchmark).
   - Preallocated flat SoA arrays sized up to `MaxPlayers` (e.g. 65,536 slots, ~20 MB total).
-  - Preallocated per-worker scratch slices for visible IDs, `STATE` records, `LEAVE` IDs, and `INFO` frames.
-  - Encode each active player's 13-byte `STATE` record **once per tick** into a contiguous flat buffer before parallel fan-out.
+  - Partition active slots by socket into worker lists once per tick. Reuse per-worker scratch for the visible set, grid indexes, and `LEAVE` IDs.
+  - Encode each active player's 13-byte `STATE` record **once per tick** in grid order before parallel fan-out. Near-only ticks skip rewriting the retention stamps for already-visible players. The full-cycle leave pass uses those stamps.
 
 ### Module 5: `game` (`internal/game`)
 - **Responsibility:** Trash Panda Tycoon domain rules on top of the core contract: Caps currency, Layer Pass unlocks (`Sewer Pass`, `Trash Glider`), 7 collectible Hats, deterministic Gold Dumpster lid-prying minigame replay/verification, Splat projectile broadcasts, local Chat rate limiting, and 16×16 density heatmap generation.
@@ -90,7 +91,7 @@ The server is structured into **five deep modules** separated by clean **seams**
   - `OnPlayerJoin(ctx TickContext, p *PlayerExt)`
   - `OnUseReward(ctx TickContext, p *PlayerExt, outcome uint16, reward uint64)` (credits Caps 1:1 alongside Core Balance)
   - `HandleExtension(ctx TickContext, p *PlayerExt, opcode uint8, payload []byte)`
-  - `OnTick(ctx TickContext)` (emote auto-expiry, then `BuildHeatmap(players []PlayerExt, dst *[256]byte)` + `HEATMAP` broadcast every 100 ticks / 5 s)
+  - `OnTick(ctx TickContext)` (emote auto-expiry, then `BuildHeatmap(players []PlayerExt, dst *[256]byte)` every 100 ticks / 5 s and delivery to four slot cohorts over four consecutive ticks)
   - `TickContext.Host` (`ExtHost`: `Send`, `Broadcast`, `BroadcastAll`) queues extension frames on the reliable lane.
 
 ---
@@ -187,7 +188,7 @@ All extension frames use the standard `u16 len, u8 opcode, payload` format on th
 | `0xA2` | `DUMPSTER_RES` | `u8 kind, u8 dumpsterId, u32 seedOrReward, u8 bonusHat` | `kind=0`: start (`seed`), `kind=1`: success (`rewardCaps`, `bonusHat`), `kind=2`: woke watchdog (fail). |
 | `0xA4` | `SPLAT_EVT` | `u32 fromId, f32 x, f32 y, i8 dx, i8 dy, u8 trashKind` | To players within 150 units of thrower (only when thrown). |
 | `0xA6` | `CHAT_EVT` | `u32 fromId, str text` | To players within 150 units of speaker (only when spoken). |
-| `0xA7` | `HEATMAP` | `u32 tick, 256 × u8 density` | Every 100 ticks (5 s) to all players (~50 B/s per player). Encodes 16×16 world crowd density. |
+| `0xA7` | `HEATMAP` | `u32 tick, 256 × u8 density` | Samples 16×16 world crowd density every 100 ticks (5 s). Four slot cohorts receive the sample over four ticks starting at the sample tick (~50 B/s per player). |
 
 ---
 
