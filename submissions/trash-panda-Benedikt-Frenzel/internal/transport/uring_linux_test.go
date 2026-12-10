@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 
@@ -451,7 +452,7 @@ func TestTxRingEnterRetryAndRewind(t *testing.T) {
 	}
 	a.workers[0].ring = r
 	for i := 0; i < 3; i++ {
-		r.push(-1, nil, uint64(i))
+		r.push(a, 0, b, i, false)
 	}
 
 	var calls [][2]uint32
@@ -496,8 +497,8 @@ func TestTxRingEnterRetryAndRewind(t *testing.T) {
 	// A genuine failure must drop the two unconsumed SQEs (1 + 2 datagrams)
 	// and rewind the tail to the kernel head.
 	b.segs[0], b.segs[1] = 1, 2
-	r.push(-1, nil, 0)
-	r.push(-1, nil, 1)
+	r.push(a, 0, b, 0, false)
+	r.push(a, 0, b, 1, false)
 	r.enter = func(submit, need uint32) unix.Errno {
 		calls = append(calls, [2]uint32{submit, need})
 		return unix.EIO
@@ -806,8 +807,8 @@ func TestTxRingEnterBoundedRetryAndInFlightDrain(t *testing.T) {
 		b.n = 2
 		b.segs[0], b.segs[1] = 1, 3
 		r, _, sqTail, _, _ := newMockRing(a)
-		r.push(-1, nil, 0)
-		r.push(-1, nil, 1)
+		r.push(a, 0, b, 0, false)
+		r.push(a, 0, b, 1, false)
 
 		calls := 0
 		r.enter = func(submit, need uint32) unix.Errno {
@@ -832,8 +833,8 @@ func TestTxRingEnterBoundedRetryAndInFlightDrain(t *testing.T) {
 		b.n = 2
 		b.segs[0], b.segs[1] = 1, 1
 		r, _, _, _, _ := newMockRing(a)
-		r.push(-1, nil, 0)
-		r.push(-1, nil, 1)
+		r.push(a, 0, b, 0, false)
+		r.push(a, 0, b, 1, false)
 		a.Stop()
 
 		calls := 0
@@ -857,7 +858,7 @@ func TestTxRingEnterBoundedRetryAndInFlightDrain(t *testing.T) {
 		b.segs[0], b.segs[1], b.segs[2] = 1, 2, 1
 		r, sqHead, sqTail, cqHead, cqTail := newMockRing(a)
 		for i := 0; i < 3; i++ {
-			r.push(-1, nil, uint64(i))
+			r.push(a, 0, b, i, false)
 		}
 
 		var calls [][2]uint32
@@ -900,8 +901,8 @@ func TestTxRingEnterBoundedRetryAndInFlightDrain(t *testing.T) {
 		b.n = 2
 		b.segs[0], b.segs[1] = 1, 1
 		r, sqHead, _, _, _ := newMockRing(a)
-		r.push(-1, nil, 0)
-		r.push(-1, nil, 1)
+		r.push(a, 0, b, 0, false)
+		r.push(a, 0, b, 1, false)
 
 		calls := 0
 		r.enter = func(submit, need uint32) unix.Errno {
@@ -929,4 +930,414 @@ func openFDs(t *testing.T) int {
 		t.Fatalf("read /proc/self/fd: %v", err)
 	}
 	return len(ents)
+}
+
+// The fixed and sticky tests below share one synthetic tick shape: a short
+// plain datagram plus a three-segment GSO train whose last segment is short.
+const (
+	testTrainSegs = 3
+	testTrainLast = 137
+)
+
+// testTrain builds the contiguous scratch a packed multi-segment tick would
+// occupy: two full DGramMax segments and a short final one.
+func testTrain(sid uint32) []byte {
+	buf := make([]byte, (testTrainSegs-1)*protocol.DGramMax+testTrainLast)
+	for seg := 0; seg < testTrainSegs; seg++ {
+		start := seg * protocol.DGramMax
+		end := start + protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			end = start + testTrainLast
+		}
+		base := buf[start:end]
+		for k := protocol.DataHdr; k < len(base); k++ {
+			base[k] = byte(seg + 1)
+		}
+		protocol.AppendDataHeader(base[:0], sid, 0, 1, 1, uint8(seg), testTrainSegs)
+	}
+	return buf
+}
+
+// emitPlainAndTrain queues one short datagram and one GSO train on a socket.
+func emitPlainAndTrain(a *LinuxUDPAdapter, sock int, to Addr, plain, train []byte) {
+	a.emit(0, sock, to, plain)
+	for seg := 0; seg < testTrainSegs; seg++ {
+		start := seg * protocol.DGramMax
+		end := start + protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			end = start + testTrainLast
+		}
+		a.emit(0, sock, to, train[start:end])
+	}
+}
+
+// checkPlainAndTrain reads back what emitPlainAndTrain queued and checks every
+// datagram byte for byte.
+func checkPlainAndTrain(t *testing.T, conn *net.UDPConn, plain, train []byte, sid uint32) {
+	t.Helper()
+	got := readWire(t, conn, 1+testTrainSegs)
+	if !bytes.Equal(got[0], plain) {
+		t.Fatalf("plain datagram differs")
+	}
+	for seg := 0; seg < testTrainSegs; seg++ {
+		wantLen := protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			wantLen = testTrainLast
+		}
+		off := seg * protocol.DGramMax
+		if !bytes.Equal(got[1+seg], train[off:off+wantLen]) {
+			t.Fatalf("train segment %d differs", seg)
+		}
+		data := decodeData(t, got[1+seg])
+		if data.Session != sid || data.Tick != 1 || int(data.Seg) != seg || int(data.NSeg) != testTrainSegs {
+			t.Fatalf("train segment %d header = %+v", seg, data)
+		}
+	}
+}
+
+// TestLinuxUringFixedDirectSend drives the steady-state path end to end:
+// registered files and IORING_OP_SEND with addr2 while the socket-level
+// UDP_SEGMENT splits a train, on two loopback sockets at once.
+func TestLinuxUringFixedDirectSend(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	if !a.stickyGSO.Load() || !a.directSend.Load() {
+		t.Fatalf("sticky GSO/direct send off (sticky=%t direct=%t)", a.stickyGSO.Load(), a.directSend.Load())
+	}
+	if fixed, total := a.FixedFiles(); fixed != total || total != 1 {
+		t.Fatalf("FixedFiles = (%d, %d), want (1, 1)", fixed, total)
+	}
+	if mode := a.SendMode(); mode != "direct" {
+		t.Fatalf("SendMode = %q, want direct", mode)
+	}
+	// The ABI offsets this file assumes: addr2 at 8, addr_len at 44.
+	if off := unsafe.Offsetof(ioUringSqe{}.Addr2); off != 8 {
+		t.Fatalf("Addr2 offset = %d, want 8", off)
+	}
+	if off := unsafe.Offsetof(ioUringSqe{}.AddrLen); off != 44 {
+		t.Fatalf("AddrLen offset = %d, want 44", off)
+	}
+
+	const sockets = 2
+	conns := make([]*net.UDPConn, sockets)
+	addrs := make([]Addr, sockets)
+	for s := range conns {
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(s)})
+		if err != nil {
+			t.Fatalf("DialUDP %d: %v", s, err)
+		}
+		defer conn.Close()
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conns[s] = conn
+		addrs[s] = Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	}
+
+	plain := make([]byte, 100)
+	for i := range plain {
+		plain[i] = byte(0x40 + i)
+	}
+	trains := make([][]byte, sockets)
+	for s := 0; s < sockets; s++ {
+		trains[s] = testTrain(uint32(s + 1))
+		emitPlainAndTrain(a, s, addrs[s], plain, trains[s])
+	}
+	a.FlushWorker(0)
+	for s := 0; s < sockets; s++ {
+		checkPlainAndTrain(t, conns[s], plain, trains[s], uint32(s+1))
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+	if !a.directSend.Load() {
+		t.Fatal("the kernel rejected the direct SEND path")
+	}
+
+	// One direct, fixed-file push must name the socket by index and carry the
+	// destination sockaddr in addr2.
+	b := &txBatch{
+		iovs:  []unix.Iovec{{Base: &plain[0], Len: uint64(len(plain))}},
+		addrs: []unix.RawSockaddrInet4{{Family: unix.AF_INET, Addr: addrs[0].IP}},
+		msgs:  make([]unix.Mmsghdr, 1),
+		segs:  []uint8{1},
+	}
+	r := &txRing{fixedFiles: true, sqMask: 3, sqes: make([]ioUringSqe, 4), sqArray: make([]uint32, 4)}
+	r.push(a, 3, b, 0, true)
+	sqe := r.sqes[0]
+	if sqe.Opcode != ioringOpSend || sqe.Flags != iosqeFixedFile || sqe.Fd != 3 {
+		t.Fatalf("SQE = opcode %d flags %#x fd %d, want SEND, fixed file, fd 3",
+			sqe.Opcode, sqe.Flags, sqe.Fd)
+	}
+	if sqe.Addr != uint64(uintptr(unsafe.Pointer(&plain[0]))) || sqe.Len != uint32(len(plain)) {
+		t.Fatalf("SQE buffer = %#x/%d, want %#x/%d", sqe.Addr, sqe.Len,
+			uintptr(unsafe.Pointer(&plain[0])), len(plain))
+	}
+	if sqe.Addr2 != uint64(uintptr(unsafe.Pointer(&b.addrs[0]))) ||
+		sqe.AddrLen != uint16(unix.SizeofSockaddrInet4) {
+		t.Fatalf("SQE destination = %#x/%d, want the sockaddr and %d",
+			sqe.Addr2, sqe.AddrLen, unix.SizeofSockaddrInet4)
+	}
+	if sqe.MsgFlags != uint32(unix.MSG_DONTWAIT) || sqe.Ioprio != 0 {
+		t.Fatalf("SQE msg_flags/ioprio = %#x/%d, want MSG_DONTWAIT/0", sqe.MsgFlags, sqe.Ioprio)
+	}
+}
+
+// TestLinuxUringIntactTrainAtCap queues 255 plain messages and then a
+// three-segment train as message 256: the batch must stay open until the
+// train's last segment, so the train is submitted as one intact GSO SQE.
+func TestLinuxUringIntactTrainAtCap(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	a.gso.Store(true)
+	a.stickyGSO.Store(true)
+	a.directSend.Store(true)
+	b := &a.workers[0].batches[0]
+
+	const entries = 1024
+	var sqHead, sqTail, cqHead, cqTail uint32
+	r := &txRing{
+		fd: -1, entries: entries,
+		sqHead: &sqHead, sqTail: &sqTail, sqMask: entries - 1,
+		sqArray: make([]uint32, entries), sqes: make([]ioUringSqe, entries),
+		cqHead: &cqHead, cqTail: &cqTail, cqMask: entries - 1,
+		cqes: make([]ioUringCqe, entries),
+	}
+	a.workers[0].ring = r
+	var pushed []ioUringSqe
+	r.enter = func(submit, need uint32) unix.Errno {
+		tail := atomic.LoadUint32(&sqTail)
+		for h := atomic.LoadUint32(&sqHead); h != tail; h++ {
+			pushed = append(pushed, r.sqes[h&r.sqMask])
+		}
+		for n := uint32(0); n < need; n++ {
+			r.cqes[cqTail&r.cqMask] = ioUringCqe{Res: 1}
+			cqTail++
+		}
+		atomic.StoreUint32(&sqHead, tail)
+		return 0
+	}
+
+	msg := make([]byte, 32)
+	msg[0] = 0x7f
+	for i := 0; i < sendBatchCap-1; i++ {
+		a.emit(0, 0, addrA, msg)
+	}
+	if b.n != sendBatchCap-1 {
+		t.Fatalf("queued %d plain messages, want %d", b.n, sendBatchCap-1)
+	}
+
+	train := testTrain(9)
+	a.emit(0, 0, addrA, train[:protocol.DGramMax])
+	if b.n != sendBatchCap || !b.open {
+		t.Fatalf("after segment 0: n=%d open=%t, want a full open train", b.n, b.open)
+	}
+	a.emit(0, 0, addrA, train[protocol.DGramMax:2*protocol.DGramMax])
+	if b.n != sendBatchCap || !b.open || !b.gso || b.segs[sendBatchCap-1] != 2 {
+		t.Fatalf("after segment 1: n=%d open=%t gso=%t segs=%d, want still open at segment 2",
+			b.n, b.open, b.gso, b.segs[sendBatchCap-1])
+	}
+	a.emit(0, 0, addrA, train[2*protocol.DGramMax:])
+	if b.n != 0 {
+		t.Fatalf("train closed but batch still holds %d messages", b.n)
+	}
+	if len(pushed) != sendBatchCap {
+		t.Fatalf("flushed %d SQEs, want %d", len(pushed), sendBatchCap)
+	}
+	last := pushed[len(pushed)-1]
+	if last.Opcode != ioringOpSend || last.Len != uint32(2*protocol.DGramMax+testTrainLast) {
+		t.Fatalf("last SQE = opcode %d len %d, want one %d-byte SEND",
+			last.Opcode, last.Len, 2*protocol.DGramMax+testTrainLast)
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestLinuxUringFixedFilesFallback clears the registration flag (the state a
+// rejected IORING_REGISTER_FILES leaves) and checks fixed and plain messages
+// still go out with the real fd.
+func TestLinuxUringFixedFilesFallback(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	for w := range a.workers {
+		a.workers[w].ring.fixedFiles = false
+	}
+	if fixed, _ := a.FixedFiles(); fixed != 0 {
+		t.Fatalf("FixedFiles = %d after clearing, want 0", fixed)
+	}
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	plain := bytes.Repeat([]byte{0x5a}, 64)
+	train := testTrain(4)
+	emitPlainAndTrain(a, 0, to, plain, train)
+	a.FlushWorker(0)
+
+	checkPlainAndTrain(t, conn, plain, train, 4)
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestLinuxUringSendmsgFallback turns the direct path off (the state a kernel
+// without SEND-with-addr2 leaves) and checks IORING_OP_SENDMSG still delivers
+// both a plain message and a cmsg-tagged train.
+func TestLinuxUringSendmsgFallback(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	if !a.directSend.Load() {
+		t.Skip("host kernel refused the direct SEND path; SENDMSG fallback is the default")
+	}
+	a.directSend.Store(false)
+	if mode := a.SendMode(); mode != "sendmsg" {
+		t.Fatalf("SendMode = %q, want sendmsg", mode)
+	}
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(1)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	plain := bytes.Repeat([]byte{0x5b}, 64)
+	train := testTrain(5)
+	emitPlainAndTrain(a, 1, to, plain, train)
+	a.FlushWorker(0)
+
+	checkPlainAndTrain(t, conn, plain, train, 5)
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestLinuxUringDirectSendRejected injects the -EINVAL a kernel without
+// IORING_OP_SEND-with-addr2 returns for a plain message: the direct path must
+// switch off and the message must still go out through sendmmsg.
+func TestLinuxUringDirectSendRejected(t *testing.T) {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewLinuxUDPAdapter(1)
+	a.fds[0] = pair[0]
+	a.initRings()
+	defer a.Close()
+	defer unix.Close(pair[1])
+	requireRing(t, a)
+	a.stickyGSO.Store(true)
+	a.directSend.Store(true)
+
+	plain := make([]byte, 64)
+	for i := range plain {
+		plain[i] = byte(0x70 + i)
+	}
+	a.emit(0, 0, addrA, plain)
+	b := &a.workers[0].batches[0]
+	b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+
+	a.handleCQE(0, &ioUringCqe{Res: -int32(unix.EINVAL)})
+
+	if a.directSend.Load() {
+		t.Fatal("direct send still on after the kernel refused it")
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+	got := make([]byte, len(plain)+1)
+	n, err := unix.Read(pair[1], got)
+	if err != nil {
+		t.Fatalf("read resent message: %v", err)
+	}
+	if n != len(plain) || !bytes.Equal(got[:n], plain) {
+		t.Fatalf("resent message = %d bytes, want %d identical", n, len(plain))
+	}
+	if n, err := unix.Read(pair[1], got); err != unix.EAGAIN {
+		t.Fatalf("extra datagram after resend (%d, %v)", n, err)
+	}
+}
+
+// TestLinuxUringStickyGSORejection injects the -EIO a kernel returns when it
+// cannot split a socket-level UDP_SEGMENT train: GSO, sticky GSO and the
+// direct path all switch off, and sendPlain delivers every segment.
+func TestLinuxUringStickyGSORejection(t *testing.T) {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewLinuxUDPAdapter(1)
+	a.fds[0] = pair[0]
+	a.initRings()
+	defer a.Close()
+	defer unix.Close(pair[1])
+	requireRing(t, a)
+	a.gso.Store(true)
+	a.core.padSegs.Store(true)
+	a.stickyGSO.Store(true)
+	a.directSend.Store(true)
+
+	train := testTrain(6)
+	for seg := 0; seg < testTrainSegs; seg++ {
+		start := seg * protocol.DGramMax
+		end := start + protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			end = start + testTrainLast
+		}
+		a.emit(0, 0, addrA, train[start:end])
+	}
+	b := &a.workers[0].batches[0]
+	if b.n != 1 || !b.gso || b.segs[0] != testTrainSegs {
+		t.Fatalf("queued %d messages, gso=%t, segs=%d; want one %d-segment train",
+			b.n, b.gso, b.segs[0], testTrainSegs)
+	}
+	b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+
+	a.handleCQE(0, &ioUringCqe{Res: -int32(unix.EIO)})
+
+	if a.gso.Load() || a.core.padSegs.Load() || a.stickyGSO.Load() || a.directSend.Load() {
+		t.Fatalf("after rejection: gso=%t padSegs=%t sticky=%t direct=%t, want all off",
+			a.gso.Load(), a.core.padSegs.Load(), a.stickyGSO.Load(), a.directSend.Load())
+	}
+	got := make([]byte, protocol.DGramMax+1)
+	for seg := 0; seg < testTrainSegs; seg++ {
+		wantLen := protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			wantLen = testTrainLast
+		}
+		n, err := unix.Read(pair[1], got)
+		if err != nil {
+			t.Fatalf("read fallback segment %d: %v", seg, err)
+		}
+		off := seg * protocol.DGramMax
+		if n != wantLen || !bytes.Equal(got[:n], train[off:off+wantLen]) {
+			t.Fatalf("fallback segment %d: %d bytes, want %d identical bytes", seg, n, wantLen)
+		}
+	}
+	if n, err := unix.Read(pair[1], got); err != unix.EAGAIN {
+		t.Fatalf("extra datagram after fallback (%d, %v)", n, err)
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
 }

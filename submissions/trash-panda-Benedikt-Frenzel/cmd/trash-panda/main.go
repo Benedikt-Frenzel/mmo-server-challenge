@@ -129,8 +129,10 @@ func run() error {
 	}
 	defer tx.Close()
 	activeRings, totalRings := tx.UringRings()
-	log.Printf("listening on udp %d..%d workers=%d io_uring=%d/%d",
-		cfg.port, cfg.port+transport.MaxPorts-1, cfg.workers, activeRings, totalRings)
+	fixedFiles, _ := tx.FixedFiles()
+	log.Printf("listening on udp %d..%d workers=%d io_uring=%d/%d fixed=%d/%d send=%s",
+		cfg.port, cfg.port+transport.MaxPorts-1, cfg.workers,
+		activeRings, totalRings, fixedFiles, totalRings, tx.SendMode())
 	stopOnCancel := context.AfterFunc(ctx, tx.Stop)
 	defer stopOnCancel()
 

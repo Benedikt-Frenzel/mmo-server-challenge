@@ -33,7 +33,10 @@ const (
 	ioringOffSqes        = 0x10000000
 	ioringEnterGetEvents = 1
 	ioringOpSendmsg      = 9
+	ioringOpSend         = 26 // SEND: payload in addr, destination in addr2
 	ioringFeatSingleMmap = 1 << 0
+	iosqeFixedFile       = 1 << 0 // fd is an index into the registered file table
+	ioringRegisterFiles  = 2      // IORING_REGISTER_FILES
 )
 
 // Kernel ABI structs, reproduced field for field (the compile-time assertions
@@ -64,14 +67,15 @@ type ioUringSqe struct {
 	Flags       uint8
 	Ioprio      uint16
 	Fd          int32
-	Off         uint64
-	Addr        uint64
+	Addr2       uint64 // union: off, or the SEND/RECV destination sockaddr
+	Addr        uint64 // buffer, or a pointer to the msghdr for SENDMSG
 	Len         uint32
 	MsgFlags    uint32 // union: msg_flags for SENDMSG
 	UserData    uint64
 	BufIndex    uint16
 	Personality uint16
-	SpliceFdIn  int32
+	AddrLen     uint16 // union: splice_fd_in low half, SEND/RECV sockaddr length
+	_           uint16 // union pad (__pad3)
 	Addr3       uint64
 	_           uint64
 }
@@ -83,9 +87,9 @@ type ioUringCqe struct {
 }
 
 var (
-	_ [64]byte                       = [unsafe.Sizeof(ioUringSqe{})]byte{}
-	_ [16]byte                       = [unsafe.Sizeof(ioUringCqe{})]byte{}
-	_ [120]byte                      = [unsafe.Sizeof(ioUringParams{})]byte{}
+	_ [64]byte                               = [unsafe.Sizeof(ioUringSqe{})]byte{}
+	_ [16]byte                               = [unsafe.Sizeof(ioUringCqe{})]byte{}
+	_ [120]byte                              = [unsafe.Sizeof(ioUringParams{})]byte{}
 	_ [txRingEntries - sendBatchCap]struct{} // ringSubmit pushes a full batch without chunking
 )
 
@@ -95,6 +99,9 @@ var (
 type txRing struct {
 	fd      int
 	entries uint32 // SQ entries the kernel accepted (power of two)
+	// fixedFiles reports that IORING_REGISTER_FILES installed a.fds as this
+	// ring's file table; SQEs then name a socket by index.
+	fixedFiles bool
 
 	ringMem []byte // SQ ring, or both rings when SINGLE_MMAP is supported
 	cqMem   []byte // CQ ring only when it needs its own mmap
@@ -191,19 +198,34 @@ func (r *txRing) close() {
 	}
 }
 
-// push appends one IORING_OP_SENDMSG SQE. The kernel consumes SQEs through the
-// SQ array, which stores the SQE index. The tail is local and published once
-// per chunk by ringEnter, so one chunk costs one store-release, not one per
-// message.
-func (r *txRing) push(fd int32, msg *unix.Msghdr, userData uint64) {
+// push appends one SQE for message i of batch b on socket sock. direct sends
+// it as a single IORING_OP_SEND whose addr2 points at b.addrs[i]; the
+// socket's sticky UDP_SEGMENT splits a multi-segment train. Otherwise the SQE
+// is an IORING_OP_SENDMSG that reads b.msgs[i].Hdr. With a registered file
+// table the kernel takes the socket index as fd, not the process fd.
+func (r *txRing) push(a *LinuxUDPAdapter, sock int, b *txBatch, i int, direct bool) {
 	idx := r.tail & r.sqMask
-	r.sqes[idx] = ioUringSqe{
-		Opcode:   ioringOpSendmsg,
-		Fd:       fd,
-		Addr:     uint64(uintptr(unsafe.Pointer(msg))),
-		MsgFlags: uint32(unix.MSG_DONTWAIT),
-		UserData: userData,
+	fd, flags := int32(a.fds[sock]), uint8(0)
+	if r.fixedFiles {
+		fd, flags = int32(sock), iosqeFixedFile
 	}
+	sqe := ioUringSqe{
+		Flags:    flags,
+		Fd:       fd,
+		MsgFlags: uint32(unix.MSG_DONTWAIT),
+		UserData: uint64(sock)<<32 | uint64(i),
+	}
+	if direct {
+		sqe.Opcode = ioringOpSend
+		sqe.Addr = uint64(uintptr(unsafe.Pointer(b.iovs[i].Base)))
+		sqe.Len = uint32(b.iovs[i].Len)
+		sqe.Addr2 = uint64(uintptr(unsafe.Pointer(&b.addrs[i])))
+		sqe.AddrLen = uint16(unix.SizeofSockaddrInet4)
+	} else {
+		sqe.Opcode = ioringOpSendmsg
+		sqe.Addr = uint64(uintptr(unsafe.Pointer(&b.msgs[i].Hdr)))
+	}
+	r.sqes[idx] = sqe
 	r.sqArray[idx] = idx
 	r.tail++
 }
@@ -334,7 +356,7 @@ func (a *LinuxUDPAdapter) abandonSQEs(w int) uint32 {
 }
 
 // handleCQE applies the exact sendMsgs/flushBatch outcome rules to one
-// completed SENDMSG. user_data is (socket index << 32) | message index.
+// completed SQE. user_data is (socket index << 32) | message index.
 func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	sock := int(cqe.UserData >> 32)
 	i := int(cqe.UserData & 0xffffffff)
@@ -351,13 +373,22 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	fd := a.fds[sock]
 	errno := unix.Errno(-cqe.Res)
 
-	// The kernel refused UDP_SEGMENT: turn GSO off for every later tick and
+	// The kernel refused a multi-segment train: turn every GSO path off and
 	// resend this train as plain datagrams so no datagram is lost.
-	if b.gso && (errno == unix.EIO || errno == unix.EINVAL || errno == unix.ENOPROTOOPT) {
-		a.gso.Store(false)
-		a.core.padSegs.Store(false)
+	if b.segs[i] > 1 && (errno == unix.EIO || errno == unix.EINVAL || errno == unix.ENOPROTOOPT) {
+		a.disableGSO()
 		if sent := a.sendPlain(fd, b, i, i+1); sent < int(b.segs[i]) {
 			b.dropped.Add(uint64(int(b.segs[i]) - sent))
+		}
+		return
+	}
+
+	// IORING_OP_SEND with addr2 is newer than io_uring itself: a kernel that
+	// refuses it sends this plain message through the shared sendmmsg path.
+	if b.segs[i] == 1 && (errno == unix.EINVAL || errno == unix.EOPNOTSUPP) {
+		a.directSend.Store(false)
+		if sent, _ := a.sendMsgs(fd, b, b.msgs[i:i+1]); sent < 1 {
+			b.dropped.Add(uint64(b.segs[i]))
 		}
 		return
 	}
@@ -367,8 +398,7 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
 		sent, err := a.sendMsgs(fd, b, b.msgs[i:i+1])
 		if sent < 1 && b.gso && b.gsoRejection(err) {
-			a.gso.Store(false)
-			a.core.padSegs.Store(false)
+			a.disableGSO()
 			if plain := a.sendPlain(fd, b, i, i+1); plain < int(b.segs[i]) {
 				b.dropped.Add(uint64(int(b.segs[i]) - plain))
 			}
@@ -388,6 +418,7 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
 	ws := &a.workers[w]
 	r := ws.ring
+	direct := a.directSend.Load() && a.stickyGSO.Load()
 	s, i := 0, 0
 	for {
 		for s < MaxPorts && i >= ws.batches[s].n {
@@ -401,7 +432,7 @@ func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
 		for s < MaxPorts && queued < r.entries {
 			b := &ws.batches[s]
 			for i < b.n && queued < r.entries {
-				r.push(int32(a.fds[s]), &b.msgs[i].Hdr, uint64(s)<<32|uint64(i))
+				r.push(a, s, b, i, direct)
 				i++
 				queued++
 			}
@@ -411,7 +442,7 @@ func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
 			}
 		}
 		a.ringEnter(w, queued)
-		// The kernel read Go msghdrs and scratch iovecs until the last SQE
+		// The kernel read Go buffers and sockaddrs until the last SQE
 		// completed; keep the adapter, and with it those slices, alive.
 		runtime.KeepAlive(a)
 	}
@@ -422,8 +453,10 @@ func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
 // FlushWorker, so only this batch is queued and reset.
 func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
 	b := &a.workers[w].batches[sock]
+	direct := a.directSend.Load() && a.stickyGSO.Load()
+	r := a.workers[w].ring
 	for i := 0; i < b.n; i++ {
-		a.workers[w].ring.push(int32(a.fds[sock]), &b.msgs[i].Hdr, uint64(sock)<<32|uint64(i))
+		r.push(a, sock, b, i, direct)
 	}
 	if b.n > 0 {
 		a.ringEnter(w, uint32(b.n))
@@ -439,6 +472,24 @@ func (a *LinuxUDPAdapter) initRings() {
 		if r, err := newTxRing(txRingEntries); err == nil {
 			a.workers[w].ring = r
 		}
+	}
+}
+
+// registerFixedFiles installs the bound sockets as each ring's fixed file
+// table. A ring that refuses keeps using real fds.
+func (a *LinuxUDPAdapter) registerFixedFiles() {
+	fds := make([]int32, MaxPorts)
+	for i, fd := range a.fds {
+		fds[i] = int32(fd)
+	}
+	for w := range a.workers {
+		r := a.workers[w].ring
+		if r == nil {
+			continue
+		}
+		_, _, errno := unix.Syscall6(unix.SYS_IO_URING_REGISTER, uintptr(r.fd),
+			uintptr(ioringRegisterFiles), uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), 0, 0)
+		r.fixedFiles = errno == 0
 	}
 }
 

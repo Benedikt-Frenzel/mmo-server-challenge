@@ -69,9 +69,15 @@ type LinuxUDPAdapter struct {
 	closed  atomic.Bool
 	started atomic.Bool
 	gso     atomic.Bool // UDP_SEGMENT accepted; cleared on the first rejection
-	once    sync.Once
-	wg      sync.WaitGroup
-	workers []linuxWorker
+	// stickyGSO reports that every socket carries UDP_SEGMENT = DGramMax as a
+	// socket option, so one plain send is split by the kernel with no cmsg.
+	stickyGSO atomic.Bool
+	// directSend reports that ring SQEs go out as IORING_OP_SEND with the
+	// destination in addr2 instead of IORING_OP_SENDMSG.
+	directSend atomic.Bool
+	once       sync.Once
+	wg         sync.WaitGroup
+	workers    []linuxWorker
 }
 
 // NewLinuxUDPAdapter builds an adapter with one send batch per fan-out worker.
@@ -149,10 +155,25 @@ func (a *LinuxUDPAdapter) Start(basePort int) error {
 		a.ports[i] = sa.(*unix.SockaddrInet4).Port
 	}
 	a.initRings()
+	a.registerFixedFiles()
 	// Multi-datagram ticks go out as one UDP_SEGMENT message; the first
 	// rejection turns this off and the batches fall back to plain datagrams.
 	a.core.padSegs.Store(true)
 	a.gso.Store(true)
+	// Sticky socket GSO: with UDP_SEGMENT on the socket, a send larger than
+	// DGramMax is split by the kernel, so the ring needs no cmsg at all.
+	sticky := true
+	for i := 0; i < MaxPorts; i++ {
+		if err := unix.SetsockoptInt(a.fds[i], unix.SOL_UDP, unix.UDP_SEGMENT, protocol.DGramMax); err != nil {
+			sticky = false
+		}
+	}
+	if sticky {
+		a.stickyGSO.Store(true)
+		if active, _ := a.UringRings(); active > 0 {
+			a.directSend.Store(true)
+		}
+	}
 	for i := 0; i < MaxPorts; i++ {
 		a.wg.Add(1)
 		go a.recvLoop(i, a.fds[i])
@@ -239,33 +260,35 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		b.iovs[i].Len += uint64(len(d))
 		b.seg = seg
 		b.open = b.segs[i] < maxGSOSegs && seg+1 < nseg
-		return
-	}
-	// A new message starts here. Splitting a train across a flush is fine:
-	// every datagram stands on its own.
-	i := b.n
-	b.iovs[i] = unix.Iovec{Base: &d[0], Len: uint64(len(d))}
-	raw := &b.addrs[i]
-	raw.Family = unix.AF_INET
-	raw.Addr = to.IP
-	p := (*[2]byte)(unsafe.Pointer(&raw.Port))
-	p[0] = byte(to.Port >> 8)
-	p[1] = byte(to.Port)
-	b.msgs[i].Hdr = unix.Msghdr{
-		Name:    (*byte)(unsafe.Pointer(raw)),
-		Namelen: uint32(unix.SizeofSockaddrInet4),
-		Iov:     &b.iovs[i],
-		Iovlen:  1,
-	}
-	b.msgs[i].Len = 0
-	b.segs[i] = 1
-	b.n++
-	if gso {
-		b.open, b.seg = seg+1 < nseg, seg
 	} else {
-		b.open = false // not this train's next segment: the train is closed
+		// A new message starts here. Splitting a train across a flush is fine:
+		// every datagram stands on its own.
+		i := b.n
+		b.iovs[i] = unix.Iovec{Base: &d[0], Len: uint64(len(d))}
+		raw := &b.addrs[i]
+		raw.Family = unix.AF_INET
+		raw.Addr = to.IP
+		p := (*[2]byte)(unsafe.Pointer(&raw.Port))
+		p[0] = byte(to.Port >> 8)
+		p[1] = byte(to.Port)
+		b.msgs[i].Hdr = unix.Msghdr{
+			Name:    (*byte)(unsafe.Pointer(raw)),
+			Namelen: uint32(unix.SizeofSockaddrInet4),
+			Iov:     &b.iovs[i],
+			Iovlen:  1,
+		}
+		b.msgs[i].Len = 0
+		b.segs[i] = 1
+		b.n++
+		if gso {
+			b.open, b.seg = seg+1 < nseg, seg
+		} else {
+			b.open = false // not this train's next segment: the train is closed
+		}
 	}
-	if b.n == sendBatchCap {
+	// Flush a full batch only once no train is still open: a 256th
+	// multi-segment tick must keep all its segments in one GSO SQE.
+	if b.n == sendBatchCap && !b.open {
 		a.flushBatch(w, sock)
 	}
 }
@@ -318,8 +341,7 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 		// and stop packing trains from now on. Another socket or worker may
 		// already have turned GSO off, but this batch still carries a tagged
 		// message, so the fallback must run regardless.
-		a.gso.Store(false)
-		a.core.padSegs.Store(false)
+		a.disableGSO()
 		left := b.segments(done, b.n)
 		b.gso = false
 		if sent := a.sendPlain(fd, b, done, b.n); sent < left {
@@ -340,6 +362,22 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 // batch that still carries a tagged message; the datagrams then go out plain.
 func (b *txBatch) gsoRejection(err error) bool {
 	return b.gso && (err == unix.EIO || err == unix.EINVAL || err == unix.ENOPROTOOPT)
+}
+
+// disableGSO turns every GSO mechanism off after the kernel refused one
+// train: packed cmsg trains, sticky socket UDP_SEGMENT and the direct SEND
+// path that relied on it. Clearing the option also keeps a later retry on the
+// same socket from splitting a plain datagram.
+func (a *LinuxUDPAdapter) disableGSO() {
+	a.gso.Store(false)
+	a.core.padSegs.Store(false)
+	a.stickyGSO.Store(false)
+	a.directSend.Store(false)
+	for _, fd := range a.fds {
+		if fd >= 0 {
+			_ = unix.SetsockoptInt(fd, unix.SOL_UDP, unix.UDP_SEGMENT, 0)
+		}
+	}
 }
 
 // sendMsgs sends msgs until they are all out, the adapter closes, or a hard
@@ -451,6 +489,29 @@ func (a *LinuxUDPAdapter) UringRings() (active, total int) {
 		}
 	}
 	return active, len(a.workers)
+}
+
+// FixedFiles returns how many worker rings use a registered file table out of
+// the total worker count.
+func (a *LinuxUDPAdapter) FixedFiles() (fixed, total int) {
+	for w := range a.workers {
+		if r := a.workers[w].ring; r != nil && r.fixedFiles {
+			fixed++
+		}
+	}
+	return fixed, len(a.workers)
+}
+
+// SendMode names the send path in use: direct SEND with addr2, SENDMSG through
+// the rings, or sendmmsg when no ring is available.
+func (a *LinuxUDPAdapter) SendMode() string {
+	if a.directSend.Load() {
+		return "direct"
+	}
+	if active, _ := a.UringRings(); active > 0 {
+		return "sendmsg"
+	}
+	return "sendmmsg"
 }
 
 // recvLoop reads one socket with recvmmsg until Close.
