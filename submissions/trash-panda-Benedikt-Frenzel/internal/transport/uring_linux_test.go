@@ -1341,3 +1341,163 @@ func TestLinuxUringStickyGSORejection(t *testing.T) {
 		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
 	}
 }
+
+// checkTrain reads one train's worth of datagrams and compares them byte for
+// byte with the contiguous scratch.
+func checkTrain(t *testing.T, conn *net.UDPConn, train []byte) {
+	t.Helper()
+	got := readWire(t, conn, testTrainSegs)
+	for seg := 0; seg < testTrainSegs; seg++ {
+		wantLen := protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			wantLen = testTrainLast
+		}
+		off := seg * protocol.DGramMax
+		if !bytes.Equal(got[seg], train[off:off+wantLen]) {
+			t.Fatalf("train segment %d differs", seg)
+		}
+	}
+}
+
+// TestLinuxUringFullBatchTrainNotContinued queues 255 plain messages and
+// segment 0 of a train as message 256, then turns GSO off so the train cannot
+// continue. The next segment must flush the full batch instead of writing slot
+// 257, and every datagram must still arrive byte for byte.
+func TestLinuxUringFullBatchTrainNotContinued(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	if !a.stickyGSO.Load() || !a.directSend.Load() {
+		t.Skip("sticky GSO/direct send unavailable; the plain paths are covered separately")
+	}
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetReadBuffer(4 << 20)
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	train := testTrain(11)
+
+	want := make([][]byte, 0, sendBatchCap+testTrainSegs)
+	for i := 0; i < sendBatchCap-1; i++ {
+		m := make([]byte, 32)
+		m[0] = 0x7f
+		binary.LittleEndian.PutUint32(m[1:], uint32(i))
+		for k := 5; k < len(m); k++ {
+			m[k] = byte(i*7 + k)
+		}
+		a.emit(0, 0, to, m)
+		want = append(want, m)
+	}
+	b := &a.workers[0].batches[0]
+	a.emit(0, 0, to, train[:protocol.DGramMax])
+	if b.n != sendBatchCap || !b.open {
+		t.Fatalf("queued n=%d open=%t, want a full batch with an open train", b.n, b.open)
+	}
+
+	// The train cannot continue after this: the next segment must flush the
+	// 256 queued messages before taking slot 0.
+	a.disableGSO()
+	a.emit(0, 0, to, train[protocol.DGramMax:2*protocol.DGramMax])
+	a.emit(0, 0, to, train[2*protocol.DGramMax:])
+	a.FlushWorker(0)
+
+	for seg := 0; seg < testTrainSegs; seg++ {
+		start := seg * protocol.DGramMax
+		end := start + protocol.DGramMax
+		if seg == testTrainSegs-1 {
+			end = start + testTrainLast
+		}
+		want = append(want, train[start:end])
+	}
+	got := readWire(t, conn, len(want))
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Fatalf("datagram %d differs", i)
+		}
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestLinuxUringDisableGSOKeepsStickySplit proves disableGSO leaves the
+// socket's UDP_SEGMENT intact, so a train another worker already queued as a
+// cmsg-free IORING_OP_SEND still splits at DGramMax. Later ticks stop building
+// GSO trains and go out as plain datagrams.
+func TestLinuxUringDisableGSOKeepsStickySplit(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	if !a.stickyGSO.Load() || !a.directSend.Load() {
+		t.Skip("sticky GSO/direct send unavailable; the plain paths are covered separately")
+	}
+	if got, err := unix.GetsockoptInt(a.fds[0], unix.SOL_UDP, unix.UDP_SEGMENT); err != nil || got != protocol.DGramMax {
+		t.Fatalf("Start left UDP_SEGMENT at %d, %v; want %d", got, err, protocol.DGramMax)
+	}
+
+	const sock = 1
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(sock)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	train := testTrain(12)
+
+	a.emit(0, sock, to, train[:protocol.DGramMax])
+	a.emit(0, sock, to, train[protocol.DGramMax:2*protocol.DGramMax])
+	a.emit(0, sock, to, train[2*protocol.DGramMax:])
+	b := &a.workers[0].batches[sock]
+	if b.n != 1 || !b.gso || b.segs[0] != testTrainSegs {
+		t.Fatalf("queued n=%d gso=%t segs=%d, want one %d-segment direct train",
+			b.n, b.gso, b.segs[0], testTrainSegs)
+	}
+
+	// Another worker's rejection turns GSO off while this train is still
+	// queued as a cmsg-free SEND.
+	a.disableGSO()
+	if a.gso.Load() || a.core.padSegs.Load() || a.stickyGSO.Load() || a.directSend.Load() {
+		t.Fatalf("after disableGSO: gso=%t padSegs=%t sticky=%t direct=%t, want all off",
+			a.gso.Load(), a.core.padSegs.Load(), a.stickyGSO.Load(), a.directSend.Load())
+	}
+	if got, err := unix.GetsockoptInt(a.fds[sock], unix.SOL_UDP, unix.UDP_SEGMENT); err != nil || got != protocol.DGramMax {
+		t.Fatalf("disableGSO cleared UDP_SEGMENT to %d, %v; the queued train would leave unsplit", got, err)
+	}
+
+	r := a.workers[0].ring
+	for i := 0; i < b.n; i++ {
+		r.push(a, sock, b, i, true)
+	}
+	a.ringEnter(0, uint32(b.n))
+	b.reset()
+	checkTrain(t, conn, train)
+
+	// The next tick no longer builds a train: three plain messages instead.
+	a.emit(0, sock, to, train[:protocol.DGramMax])
+	a.emit(0, sock, to, train[protocol.DGramMax:2*protocol.DGramMax])
+	a.emit(0, sock, to, train[2*protocol.DGramMax:])
+	if b.n != testTrainSegs || b.gso || b.open {
+		t.Fatalf("next tick n=%d gso=%t open=%t, want %d plain messages",
+			b.n, b.gso, b.open, testTrainSegs)
+	}
+	a.FlushWorker(0)
+	checkTrain(t, conn, train)
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}

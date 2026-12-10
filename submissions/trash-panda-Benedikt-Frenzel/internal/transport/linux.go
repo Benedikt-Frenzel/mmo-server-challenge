@@ -262,7 +262,12 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		b.open = b.segs[i] < maxGSOSegs && seg+1 < nseg
 	} else {
 		// A new message starts here. Splitting a train across a flush is fine:
-		// every datagram stands on its own.
+		// every datagram stands on its own. A full batch whose open train can
+		// no longer continue (GSO turned off, or a non-contiguous segment) must
+		// flush before writing slot 257 of a 256-slot batch.
+		if b.n == sendBatchCap {
+			a.flushBatch(w, sock)
+		}
 		i := b.n
 		b.iovs[i] = unix.Iovec{Base: &d[0], Len: uint64(len(d))}
 		raw := &b.addrs[i]
@@ -364,20 +369,17 @@ func (b *txBatch) gsoRejection(err error) bool {
 	return b.gso && (err == unix.EIO || err == unix.EINVAL || err == unix.ENOPROTOOPT)
 }
 
-// disableGSO turns every GSO mechanism off after the kernel refused one
-// train: packed cmsg trains, sticky socket UDP_SEGMENT and the direct SEND
-// path that relied on it. Clearing the option also keeps a later retry on the
-// same socket from splitting a plain datagram.
+// disableGSO turns the GSO mechanisms off after the kernel refused one train:
+// packed cmsg trains, sticky socket-level UDP_SEGMENT and the direct SEND path
+// that relied on it. The socket option itself stays on purpose: every plain
+// datagram this server sends is <= DGramMax, while a train another worker has
+// already queued as a cmsg-free IORING_OP_SEND still needs the kernel to split
+// it.
 func (a *LinuxUDPAdapter) disableGSO() {
 	a.gso.Store(false)
 	a.core.padSegs.Store(false)
 	a.stickyGSO.Store(false)
 	a.directSend.Store(false)
-	for _, fd := range a.fds {
-		if fd >= 0 {
-			_ = unix.SetsockoptInt(fd, unix.SOL_UDP, unix.UDP_SEGMENT, 0)
-		}
-	}
 }
 
 // sendMsgs sends msgs until they are all out, the adapter closes, or a hard
