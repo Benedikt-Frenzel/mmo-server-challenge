@@ -20,12 +20,16 @@ import (
 const (
 	// One worker submits at most this many messages per enter; a full
 	// FlushWorker is therefore split into a few chunks.
-	txRingEntries = 512
+	txRingEntries = 1024
 
 	// Bound consecutive zero-progress EAGAIN/ENOMEM retries so kernel memory
 	// pressure cannot spin a worker at 100% CPU forever.
 	ringMaxEmptyRetries = 64
 	ringSpinRetries     = 4
+
+	// The shared SQ/CQ ring header ends at the first CQE slot; a ring without
+	// IORING_SETUP_NO_SQARRAY always reports a larger Array offset.
+	ioringRingHeader = 64
 
 	// uapi/linux/io_uring.h.
 	ioringOffSqRing      = 0
@@ -37,6 +41,12 @@ const (
 	ioringFeatSingleMmap = 1 << 0
 	iosqeFixedFile       = 1 << 0 // fd is an index into the registered file table
 	ioringRegisterFiles  = 2      // IORING_REGISTER_FILES
+
+	// io_uring_setup flags (uapi/linux/io_uring.h).
+	ioringSetupCoopTaskrun  = 1 << 8
+	ioringSetupSingleIssuer = 1 << 12
+	ioringSetupDeferTaskrun = 1 << 13
+	ioringSetupNoSqarray    = 1 << 16
 )
 
 // Kernel ABI structs, reproduced field for field (the compile-time assertions
@@ -99,9 +109,16 @@ var (
 type txRing struct {
 	fd      int
 	entries uint32 // SQ entries the kernel accepted (power of two)
+	flags   uint32 // setup flags requested at creation
 	// fixedFiles reports that IORING_REGISTER_FILES installed a.fds as this
 	// ring's file table; SQEs then name a socket by index.
 	fixedFiles bool
+	// noSqArray reports that the kernel removed the SQ index array, so SQE i
+	// is read directly from sqes[i] and the array must not be written.
+	noSqArray bool
+	// singleIssuer reports IORING_SETUP_SINGLE_ISSUER: every enter must come
+	// from the task that created the ring.
+	singleIssuer bool
 
 	ringMem []byte // SQ ring, or both rings when SINGLE_MMAP is supported
 	cqMem   []byte // CQ ring only when it needs its own mmap
@@ -109,7 +126,7 @@ type txRing struct {
 
 	sqHead, sqTail *uint32
 	sqMask         uint32
-	sqArray        []uint32
+	sqArray        []uint32 // nil with NO_SQARRAY
 	sqes           []ioUringSqe
 	tail           uint32 // local SQ tail; published once per chunk
 
@@ -123,19 +140,29 @@ type txRing struct {
 }
 
 func newTxRing(entries uint32) (*txRing, error) {
+	return newTxRingWithFlags(entries, 0)
+}
+
+// newTxRingWithFlags creates a ring with the given io_uring_setup flags. Flags
+// travel in io_uring_params, not as a syscall argument.
+func newTxRingWithFlags(entries, flags uint32) (*txRing, error) {
 	if entries < 2 {
 		entries = 2
 	}
-	var p ioUringParams
+	p := ioUringParams{Flags: flags}
 	fd, _, errno := unix.Syscall(unix.SYS_IO_URING_SETUP,
 		uintptr(entries), uintptr(unsafe.Pointer(&p)), 0)
 	if errno != 0 {
 		return nil, errno
 	}
-	r := &txRing{fd: int(fd), entries: p.SqEntries}
+	r := &txRing{fd: int(fd), entries: p.SqEntries, flags: flags}
 	r.enter = r.sysEnter
+	r.singleIssuer = flags&ioringSetupSingleIssuer != 0
 
-	sqSize := int(p.SqOff.Array) + int(p.SqEntries)*4
+	// With NO_SQARRAY the kernel reports Array = 0 and indexes sqes directly;
+	// entries*4 still covers the shared ring header, so the mmap is never
+	// smaller than ioringRingHeader (one page in practice).
+	sqSize := max(int(p.SqOff.Array)+int(p.SqEntries)*4, ioringRingHeader)
 	cqSize := int(p.CqOff.Cqes) + int(p.CqEntries)*16
 	ringSize := sqSize
 	single := p.Features&ioringFeatSingleMmap != 0
@@ -144,21 +171,21 @@ func newTxRing(entries uint32) (*txRing, error) {
 	}
 
 	prot := unix.PROT_READ | unix.PROT_WRITE
-	flags := unix.MAP_SHARED | unix.MAP_POPULATE
+	flags2 := unix.MAP_SHARED | unix.MAP_POPULATE
 	var err error
-	if r.ringMem, err = unix.Mmap(int(fd), ioringOffSqRing, ringSize, prot, flags); err != nil {
+	if r.ringMem, err = unix.Mmap(int(fd), ioringOffSqRing, ringSize, prot, flags2); err != nil {
 		r.close()
 		return nil, err
 	}
 	cqBase := unsafe.Pointer(&r.ringMem[0])
 	if !single {
-		if r.cqMem, err = unix.Mmap(int(fd), ioringOffCqRing, cqSize, prot, flags); err != nil {
+		if r.cqMem, err = unix.Mmap(int(fd), ioringOffCqRing, cqSize, prot, flags2); err != nil {
 			r.close()
 			return nil, err
 		}
 		cqBase = unsafe.Pointer(&r.cqMem[0])
 	}
-	if r.sqeMem, err = unix.Mmap(int(fd), ioringOffSqes, int(p.SqEntries)*64, prot, flags); err != nil {
+	if r.sqeMem, err = unix.Mmap(int(fd), ioringOffSqes, int(p.SqEntries)*64, prot, flags2); err != nil {
 		r.close()
 		return nil, err
 	}
@@ -167,7 +194,11 @@ func newTxRing(entries uint32) (*txRing, error) {
 	r.sqHead = (*uint32)(unsafe.Add(sqBase, p.SqOff.Head))
 	r.sqTail = (*uint32)(unsafe.Add(sqBase, p.SqOff.Tail))
 	r.sqMask = *(*uint32)(unsafe.Add(sqBase, p.SqOff.RingMask))
-	r.sqArray = unsafe.Slice((*uint32)(unsafe.Add(sqBase, p.SqOff.Array)), p.SqEntries)
+	if p.SqOff.Array != 0 {
+		r.sqArray = unsafe.Slice((*uint32)(unsafe.Add(sqBase, p.SqOff.Array)), p.SqEntries)
+	} else {
+		r.noSqArray = true
+	}
 	r.sqes = unsafe.Slice((*ioUringSqe)(unsafe.Pointer(&r.sqeMem[0])), p.SqEntries)
 
 	r.cqHead = (*uint32)(unsafe.Add(cqBase, p.CqOff.Head))
@@ -198,11 +229,29 @@ func (r *txRing) close() {
 	}
 }
 
+// ensureHdr materialises the 56-byte sendmsg header of slot i. The direct SEND
+// path skips it entirely, so every fallback (sendmmsg, SENDMSG, EAGAIN, GSO and
+// direct-send rejection) calls this before the kernel reads the message. A zero
+// address family marks a connected socket (tests), which needs no destination.
+func (b *txBatch) ensureHdr(i int) {
+	h := &b.msgs[i].Hdr
+	*h = unix.Msghdr{Iov: &b.iovs[i], Iovlen: 1}
+	if b.addrs[i].Family != 0 {
+		h.Name = (*byte)(unsafe.Pointer(&b.addrs[i]))
+		h.Namelen = uint32(unix.SizeofSockaddrInet4)
+	}
+	if b.segs[i] > 1 && b.gso {
+		h.Control = &b.cmsg[i*cmsgSpace]
+		h.Controllen = uint64(cmsgSpace)
+	}
+}
+
 // push appends one SQE for message i of batch b on socket sock. direct sends
-// it as a single IORING_OP_SEND whose addr2 points at b.addrs[i]; the
-// socket's sticky UDP_SEGMENT splits a multi-segment train. Otherwise the SQE
-// is an IORING_OP_SENDMSG that reads b.msgs[i].Hdr. With a registered file
-// table the kernel takes the socket index as fd, not the process fd.
+// it as a single IORING_OP_SEND whose addr2 points at b.addrs[i]; the socket's
+// sticky UDP_SEGMENT splits a multi-segment train. Otherwise the SQE is an
+// IORING_OP_SENDMSG that reads the lazily materialised b.msgs[i].Hdr. With a
+// registered file table the kernel takes the socket index as fd, not the
+// process fd.
 func (r *txRing) push(a *LinuxUDPAdapter, sock int, b *txBatch, i int, direct bool) {
 	idx := r.tail & r.sqMask
 	fd, flags := int32(a.fds[sock]), uint8(0)
@@ -219,14 +268,19 @@ func (r *txRing) push(a *LinuxUDPAdapter, sock int, b *txBatch, i int, direct bo
 		sqe.Opcode = ioringOpSend
 		sqe.Addr = uint64(uintptr(unsafe.Pointer(b.iovs[i].Base)))
 		sqe.Len = uint32(b.iovs[i].Len)
-		sqe.Addr2 = uint64(uintptr(unsafe.Pointer(b.msgs[i].Hdr.Name)))
-		sqe.AddrLen = uint16(b.msgs[i].Hdr.Namelen)
+		if b.addrs[i].Family != 0 { // connected sockets have no destination
+			sqe.Addr2 = uint64(uintptr(unsafe.Pointer(&b.addrs[i])))
+			sqe.AddrLen = uint16(unix.SizeofSockaddrInet4)
+		}
 	} else {
+		b.ensureHdr(i)
 		sqe.Opcode = ioringOpSendmsg
 		sqe.Addr = uint64(uintptr(unsafe.Pointer(&b.msgs[i].Hdr)))
 	}
 	r.sqes[idx] = sqe
-	r.sqArray[idx] = idx
+	if !r.noSqArray {
+		r.sqArray[idx] = idx
+	}
 	r.tail++
 }
 
@@ -377,6 +431,7 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	// resend this train as plain datagrams so no datagram is lost.
 	if b.segs[i] > 1 && (errno == unix.EIO || errno == unix.EINVAL || errno == unix.ENOPROTOOPT) {
 		a.disableGSO()
+		b.ensureHdr(i)
 		if sent := a.sendPlain(fd, b, i, i+1); sent < int(b.segs[i]) {
 			b.dropped.Add(uint64(int(b.segs[i]) - sent))
 		}
@@ -387,6 +442,7 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	// refuses it sends this plain message through the shared sendmmsg path.
 	if b.segs[i] == 1 && (errno == unix.EINVAL || errno == unix.EOPNOTSUPP) {
 		a.directSend.Store(false)
+		b.ensureHdr(i)
 		if sent, _ := a.sendMsgs(fd, b, b.msgs[i:i+1]); sent < 1 {
 			b.dropped.Add(uint64(b.segs[i]))
 		}
@@ -396,6 +452,7 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 	// Backpressure: wait for POLLOUT and retry just this message through the
 	// shared sendmmsg path, which counts waits, hard errors and short sends.
 	if errno == unix.EAGAIN || errno == unix.EWOULDBLOCK {
+		b.ensureHdr(i)
 		sent, err := a.sendMsgs(fd, b, b.msgs[i:i+1])
 		if sent < 1 && b.gso && b.gsoRejection(err) {
 			a.disableGSO()
@@ -416,8 +473,12 @@ func (a *LinuxUDPAdapter) handleCQE(w int, cqe *ioUringCqe) {
 // chunks no larger than the ring. Batches stay queued until every chunk has
 // completed, so the scratch and msghdrs outlive all sends.
 func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
+	a.bindIssuer(w)
 	ws := &a.workers[w]
 	r := ws.ring
+	if r == nil {
+		return
+	}
 	direct := a.directSend.Load() && a.stickyGSO.Load()
 	s, i := 0, 0
 	for {
@@ -450,11 +511,15 @@ func (a *LinuxUDPAdapter) ringSubmitAll(w int) {
 
 // ringSubmit flushes one socket's batch through the ring. It is the mid-tick
 // path: the rest of the worker's scratch must stay untouched until
-// FlushWorker, so only this batch is queued and reset.
+// FlushWorker, so only this batch is queued. The caller resets the batch.
 func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
+	a.bindIssuer(w)
 	b := &a.workers[w].batches[sock]
 	direct := a.directSend.Load() && a.stickyGSO.Load()
 	r := a.workers[w].ring
+	if r == nil {
+		return
+	}
 	for i := 0; i < b.n; i++ {
 		r.push(a, sock, b, i, direct)
 	}
@@ -462,15 +527,66 @@ func (a *LinuxUDPAdapter) ringSubmit(w, sock int) {
 		a.ringEnter(w, uint32(b.n))
 		runtime.KeepAlive(a)
 	}
-	b.reset()
+}
+
+// bindIssuer upgrades worker w's ring once, on the OS thread of the goroutine
+// that is about to submit, to SINGLE_ISSUER/DEFER_TASKRUN. It is the in-tree
+// stand-in for an explicit BindWorkerThread call from the fan-out goroutine,
+// which owns this worker's sends for the life of the process.
+func (a *LinuxUDPAdapter) bindIssuer(w int) {
+	ws := &a.workers[w]
+	if ws.ring == nil || ws.ring.singleIssuer || ws.issuerTried {
+		return
+	}
+	ws.issuerTried = true
+	runtime.LockOSThread()
+	a.BindWorkerThread(w)
+}
+
+// BindWorkerThread moves worker w to a SINGLE_ISSUER | DEFER_TASKRUN ring
+// created on the calling thread. Call it once from the runtime.LockOSThread
+// bound goroutine that will submit this worker's SQEs, before its first send:
+// the kernel then rejects enters from any other task. A kernel that refuses
+// either flag keeps the existing ring unchanged.
+func (a *LinuxUDPAdapter) BindWorkerThread(w int) {
+	if w < 0 || w >= len(a.workers) {
+		return
+	}
+	ws := &a.workers[w]
+	old := ws.ring
+	if old == nil || old.singleIssuer {
+		return
+	}
+	flags := uint32(ioringSetupSingleIssuer | ioringSetupDeferTaskrun |
+		ioringSetupCoopTaskrun | ioringSetupNoSqarray)
+	r, err := newTxRingWithFlags(txRingEntries, flags)
+	if err != nil {
+		flags &^= ioringSetupNoSqarray
+		if r, err = newTxRingWithFlags(txRingEntries, flags); err != nil {
+			return
+		}
+	}
+	a.registerFixedFilesOn(r)
+	ws.ring = r
+	old.close()
 }
 
 // initRings gives each worker a ring. A failed setup (ENOSYS, EPERM, ENOMEM,
-// io_uring_disabled) leaves that worker on the sendmmsg path silently.
+// io_uring_disabled) leaves that worker on the sendmmsg path silently. The
+// flag sets are all multi-thread safe, so a unit test or the single-worker
+// engine path never trips SINGLE_ISSUER's -EEXIST.
 func (a *LinuxUDPAdapter) initRings() {
+	flags := [...]uint32{
+		ioringSetupCoopTaskrun | ioringSetupNoSqarray,
+		ioringSetupCoopTaskrun,
+		0,
+	}
 	for w := range a.workers {
-		if r, err := newTxRing(txRingEntries); err == nil {
-			a.workers[w].ring = r
+		for _, f := range flags {
+			if r, err := newTxRingWithFlags(txRingEntries, f); err == nil {
+				a.workers[w].ring = r
+				break
+			}
 		}
 	}
 }
@@ -478,19 +594,44 @@ func (a *LinuxUDPAdapter) initRings() {
 // registerFixedFiles installs the bound sockets as each ring's fixed file
 // table. A ring that refuses keeps using real fds.
 func (a *LinuxUDPAdapter) registerFixedFiles() {
+	for w := range a.workers {
+		if r := a.workers[w].ring; r != nil {
+			a.registerFixedFilesOn(r)
+		}
+	}
+}
+
+// registerFixedFilesOn installs a.fds as r's fixed file table.
+func (a *LinuxUDPAdapter) registerFixedFilesOn(r *txRing) {
 	fds := make([]int32, MaxPorts)
 	for i, fd := range a.fds {
 		fds[i] = int32(fd)
 	}
+	_, _, errno := unix.Syscall6(unix.SYS_IO_URING_REGISTER, uintptr(r.fd),
+		uintptr(ioringRegisterFiles), uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), 0, 0)
+	r.fixedFiles = errno == 0
+}
+
+// RingFlags names the setup flags of the first active ring for the startup log.
+func (a *LinuxUDPAdapter) RingFlags() string {
 	for w := range a.workers {
 		r := a.workers[w].ring
 		if r == nil {
 			continue
 		}
-		_, _, errno := unix.Syscall6(unix.SYS_IO_URING_REGISTER, uintptr(r.fd),
-			uintptr(ioringRegisterFiles), uintptr(unsafe.Pointer(&fds[0])), uintptr(len(fds)), 0, 0)
-		r.fixedFiles = errno == 0
+		name := "none"
+		if r.flags&ioringSetupCoopTaskrun != 0 {
+			name = "coop"
+		}
+		if r.noSqArray {
+			name += "+nosq"
+		}
+		if r.singleIssuer {
+			name += "+single"
+		}
+		return name
 	}
+	return "none"
 }
 
 func (a *LinuxUDPAdapter) closeRings() {

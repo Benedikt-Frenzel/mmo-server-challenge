@@ -214,8 +214,7 @@ func TestLinuxSendBatchBackpressure(t *testing.T) {
 			}
 			for _, value := range []byte{1, 2} {
 				a.emit(0, 0, addrA, []byte{value})
-				msg := &a.workers[0].batches[0].msgs[value-1]
-				msg.Hdr.Name, msg.Hdr.Namelen = nil, 0 // connected socketpair
+				a.workers[0].batches[0].addrs[value-1].Family = 0 // connected socketpair
 			}
 			flushed := make(chan struct{})
 			go func() {
@@ -469,7 +468,7 @@ func TestLinuxGSOFallbackTwoSockets(t *testing.T) {
 		if want := (segments-1)*protocol.DGramMax + lastLen; b.iovs[0].Len != uint64(want) {
 			t.Fatalf("socket %d train iovec is %d bytes, want %d", i, b.iovs[0].Len, want)
 		}
-		b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+		b.addrs[0].Family = 0 // connected socketpair
 		// Break the control message the way a kernel without UDP_SEGMENT
 		// answers one: the tagged message is refused with EINVAL while plain
 		// datagrams still go through.

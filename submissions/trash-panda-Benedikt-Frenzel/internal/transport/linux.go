@@ -16,7 +16,7 @@ import (
 
 const (
 	recvBatch    = 64
-	sendBatchCap = 256
+	sendBatchCap = 512
 	sockBuf      = 32 << 20
 	pollMillis   = 25
 	txFlags      = unix.MSG_DONTWAIT // TX on the blocking receive sockets
@@ -54,9 +54,24 @@ type txBatch struct {
 
 type linuxWorker struct {
 	batches [MaxPorts]txBatch
+	// queued counts messages in this worker's batches that have not reached
+	// the kernel yet, across all sockets.
+	queued int
 	// ring is nil when io_uring is unavailable or disabled for tests; the
 	// worker then uses sendmmsg exactly as before.
 	ring *txRing
+	// issuerTried records that bindIssuer already ran (or was disabled).
+	issuerTried bool
+}
+
+// anyOpen reports that some socket batch still has a GSO train open.
+func (ws *linuxWorker) anyOpen() bool {
+	for s := range ws.batches {
+		if ws.batches[s].open {
+			return true
+		}
+	}
+	return false
 }
 
 var _ Transport = (*LinuxUDPAdapter)(nil)
@@ -244,12 +259,16 @@ func sendDatagram(fd int, d []byte, to unix.Sockaddr) error {
 // emit queues a tick datagram that already lives in the worker's pack scratch.
 // Consecutive segments of one multi-datagram tick are adjacent in that scratch,
 // so they share one message tagged UDP_SEGMENT and the kernel splits them into
-// datagrams itself. No bytes are copied here.
+// datagrams itself. No bytes are copied here. With direct SEND active only the
+// iovec, address and segment count are written; the 56-byte sendmsg header is
+// materialised lazily if a fallback ever needs it.
 func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 	if w < 0 || w >= len(a.workers) || sock < 0 || sock >= MaxPorts || len(d) == 0 {
 		return
 	}
-	b := &a.workers[w].batches[sock]
+	ws := &a.workers[w]
+	b := &ws.batches[sock]
+	direct := a.directSend.Load() && a.stickyGSO.Load()
 	var seg, nseg uint8
 	if len(d) > protocol.NsegAt && d[0] == protocol.KindData {
 		seg, nseg = d[protocol.NsegAt-1], d[protocol.NsegAt]
@@ -257,24 +276,25 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 	gso := a.gso.Load() && nseg > 1
 	if gso && b.open && seg == b.seg+1 {
 		i := b.n - 1
+		// The second segment makes this message a train for the kernel to
+		// split; a lone segment needs no cmsg at all.
 		if b.segs[i] == 1 {
-			// The second segment makes this message a train for the kernel to
-			// split; a lone segment needs no cmsg at all.
 			b.gso = true
-			b.msgs[i].Hdr.Control = &b.cmsg[i*cmsgSpace]
-			b.msgs[i].Hdr.Controllen = uint64(cmsgSpace)
 		}
 		b.segs[i]++
 		// pack wrote this segment right after the previous one in the scratch,
 		// so extending the iovec covers it without a copy.
 		b.iovs[i].Len += uint64(len(d))
+		if !direct {
+			b.ensureHdr(i)
+		}
 		b.seg = seg
 		b.open = b.segs[i] < maxGSOSegs && seg+1 < nseg
 	} else {
 		// A new message starts here. Splitting a train across a flush is fine:
 		// every datagram stands on its own. A full batch whose open train can
 		// no longer continue (GSO turned off, or a non-contiguous segment) must
-		// flush before writing slot 257 of a 256-slot batch.
+		// flush before writing slot sendBatchCap.
 		if b.n == sendBatchCap {
 			a.flushBatch(w, sock)
 		}
@@ -286,24 +306,32 @@ func (a *LinuxUDPAdapter) emit(w, sock int, to Addr, d []byte) {
 		p := (*[2]byte)(unsafe.Pointer(&raw.Port))
 		p[0] = byte(to.Port >> 8)
 		p[1] = byte(to.Port)
-		b.msgs[i].Hdr = unix.Msghdr{
-			Name:    (*byte)(unsafe.Pointer(raw)),
-			Namelen: uint32(unix.SizeofSockaddrInet4),
-			Iov:     &b.iovs[i],
-			Iovlen:  1,
-		}
 		b.msgs[i].Len = 0
 		b.segs[i] = 1
 		b.n++
+		ws.queued++
+		if !direct {
+			b.ensureHdr(i)
+		}
 		if gso {
 			b.open, b.seg = seg+1 < nseg, seg
 		} else {
 			b.open = false // not this train's next segment: the train is closed
 		}
 	}
-	// Flush a full batch only once no train is still open: a 256th
-	// multi-segment tick must keep all its segments in one GSO SQE.
-	if b.n == sendBatchCap && !b.open {
+	// With a ring, a full batch or the aggregate cap flushes every socket of
+	// the worker in one cross-port enter, but never the scratch: only
+	// FlushWorker may reset it. A train still open at the per-socket cap keeps
+	// its segments together and flushes once it closes.
+	if ws.ring != nil {
+		if !b.open && (b.n == sendBatchCap || (ws.queued >= sendBatchCap && !ws.anyOpen())) {
+			a.ringSubmitAll(w)
+			for s := range ws.batches {
+				ws.batches[s].reset()
+			}
+			ws.queued = 0
+		}
+	} else if b.n == sendBatchCap && !b.open {
 		a.flushBatch(w, sock)
 	}
 }
@@ -313,15 +341,17 @@ func (a *LinuxUDPAdapter) FlushWorker(w int) {
 	if w < 0 || w >= len(a.workers) {
 		return
 	}
-	if a.workers[w].ring == nil {
+	ws := &a.workers[w]
+	if ws.ring == nil {
 		for s := 0; s < MaxPorts; s++ {
 			a.flushBatch(w, s)
 		}
 	} else {
 		a.ringSubmitAll(w)
 		for s := 0; s < MaxPorts; s++ {
-			a.workers[w].batches[s].reset()
+			ws.batches[s].reset()
 		}
+		ws.queued = 0
 	}
 	// Every iovec of this worker has been sent: the scratch is reusable.
 	a.resetScratch(w)
@@ -344,11 +374,18 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 	if b.n == 0 {
 		return
 	}
-	if a.workers[w].ring != nil {
+	ws := &a.workers[w]
+	n := b.n
+	if ws.ring != nil {
 		a.ringSubmit(w, sock)
+		b.reset()
+		ws.unqueue(n)
 		return
 	}
 	fd := a.fds[sock]
+	for i := 0; i < b.n; i++ {
+		b.ensureHdr(i)
+	}
 	done, err := a.sendMsgs(fd, b, b.msgs[:b.n])
 	var drop uint64
 	if b.gsoRejection(err) {
@@ -371,6 +408,17 @@ func (a *LinuxUDPAdapter) flushBatch(w, sock int) {
 		b.dropped.Add(drop)
 	}
 	b.reset()
+	ws.unqueue(n)
+}
+
+// unqueue credits n flushed messages to the worker, saturating so hand-built
+// test batches that never went through emit cannot underflow the counter.
+func (ws *linuxWorker) unqueue(n int) {
+	if ws.queued >= n {
+		ws.queued -= n
+	} else {
+		ws.queued = 0
+	}
 }
 
 // gsoRejection reports whether err is the kernel refusing UDP_SEGMENT on a
@@ -440,6 +488,7 @@ func (a *LinuxUDPAdapter) sendPlain(fd int, b *txBatch, from, to int) int {
 	names := make([]*byte, 0, cap(iovs))
 	namelens := make([]uint32, 0, cap(iovs))
 	for i := from; i < to; i++ {
+		b.ensureHdr(i)
 		base := b.iovs[i].Base
 		l := int(b.iovs[i].Len)
 		for q := 0; q < l; q += protocol.DGramMax {

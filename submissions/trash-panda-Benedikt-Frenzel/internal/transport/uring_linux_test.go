@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -199,7 +200,7 @@ func TestLinuxUringGSORejection(t *testing.T) {
 		t.Fatalf("queued %d messages, gso=%t, segs=%d; want one %d-segment train",
 			b.n, b.gso, b.segs[0], segments)
 	}
-	b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+	b.addrs[0].Family = 0 // connected socketpair
 
 	// The ring would carry this user_data for sock 0, message 0.
 	a.handleCQE(0, &ioUringCqe{UserData: 0, Res: -int32(unix.EIO)})
@@ -364,6 +365,12 @@ func TestLinuxUringFallback(t *testing.T) {
 	want := queuedWire(&a.workers[0].batches[0])
 	a.FlushWorker(0)
 
+	// The direct SEND path queued no msghdrs; the sendmmsg fallback must have
+	// materialised them before the kernel read the batch.
+	if h := &a.workers[0].batches[0].msgs[0].Hdr; h.Iov == nil {
+		t.Fatal("sendmmsg fallback did not materialise the lazy msghdr")
+	}
+
 	got := readWire(t, conn, len(want))
 	for i := range want {
 		if !bytes.Equal(got[i], want[i]) {
@@ -405,9 +412,11 @@ func TestLinuxUringCloseNoFDLeak(t *testing.T) {
 	}
 }
 
-// TestLinuxUringMultiChunkFlush queues 200 plain messages on each of three
-// loopback sockets: 600 > the 512-entry ring, so one FlushWorker must submit a
-// 512 + 88 split and deliver every datagram byte for byte.
+// TestLinuxUringMultiChunkFlush queues 400 messages on each of three loopback
+// sockets: 1200 > the 1024-entry ring, so one FlushWorker must submit a
+// 1024 + 176 split and deliver every datagram byte for byte. Each message is
+// the first segment of a three-segment tick, so its batch stays open and emit
+// does not aggregate-flush before FlushWorker.
 func TestLinuxUringMultiChunkFlush(t *testing.T) {
 	a := NewLinuxUDPAdapter(1)
 	if err := a.Start(0); err != nil {
@@ -416,7 +425,7 @@ func TestLinuxUringMultiChunkFlush(t *testing.T) {
 	defer a.Close()
 	requireRing(t, a)
 
-	const sockets, perSock, msgLen = 3, 200, 32
+	const sockets, perSock, msgLen = 3, 400, 32
 	conns := [sockets]*net.UDPConn{}
 	for s := range conns {
 		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(s)})
@@ -424,6 +433,7 @@ func TestLinuxUringMultiChunkFlush(t *testing.T) {
 			t.Fatalf("DialUDP %d: %v", s, err)
 		}
 		defer conn.Close()
+		_ = conn.SetReadBuffer(4 << 20)
 		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
 			t.Fatal(err)
 		}
@@ -437,10 +447,10 @@ func TestLinuxUringMultiChunkFlush(t *testing.T) {
 		to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conns[s].LocalAddr().(*net.UDPAddr).Port)}
 		for i := 0; i < perSock; i++ {
 			m := msgs[(s*perSock+i)*msgLen:][:msgLen]
-			m[0] = 0x7f // not KindData: emit never merges these into a train
-			binary.LittleEndian.PutUint32(m[1:], uint32(i))
-			m[5] = byte(s)
-			for k := 6; k < msgLen; k++ {
+			protocol.AppendDataHeader(m[:0], 1, 0, 1, 1, 0, 3) // open train: never merges
+			binary.LittleEndian.PutUint32(m[protocol.DataHdr:], uint32(i))
+			m[protocol.DataHdr+4] = byte(s)
+			for k := protocol.DataHdr + 5; k < msgLen; k++ {
 				m[k] = byte(i*7 + k)
 			}
 			a.emit(0, s, to, m)
@@ -459,11 +469,11 @@ func TestLinuxUringMultiChunkFlush(t *testing.T) {
 		got := readWire(t, conns[s], perSock)
 		seen := make([]bool, perSock)
 		for _, d := range got {
-			if len(d) != msgLen || d[0] != 0x7f || d[5] != byte(s) {
+			if len(d) != msgLen || d[0] != protocol.KindData || d[protocol.DataHdr+4] != byte(s) {
 				t.Fatalf("socket %d got %d bytes (%#x, %#x), want a %d-byte socket-%d message",
-					s, len(d), d[0], d[5], msgLen, s)
+					s, len(d), d[0], d[protocol.DataHdr+4], msgLen, s)
 			}
-			i := int(binary.LittleEndian.Uint32(d[1:]))
+			i := int(binary.LittleEndian.Uint32(d[protocol.DataHdr:]))
 			if i >= perSock || seen[i] {
 				t.Fatalf("socket %d message index %d (duplicate or out of range)", s, i)
 			}
@@ -587,14 +597,16 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			a := NewLinuxUDPAdapter(1)
 			a.fds[0] = fds[0]
 			a.initRings()
+			// The probe and the batch run on different goroutines, so keep the
+			// multi-thread-safe default ring instead of a single-issuer upgrade.
+			a.workers[0].issuerTried = true
 			defer a.Close()
 			requireRing(t, a)
 			if mode.direct {
 				a.stickyGSO.Store(true) // connected socketpair sends plain datagrams
 				a.directSend.Store(true)
 				a.emit(0, 0, addrA, []byte{1})
-				hdr := &a.workers[0].batches[0].msgs[0].Hdr
-				hdr.Name, hdr.Namelen = nil, 0
+				a.workers[0].batches[0].addrs[0].Family = 0 // connected socketpair
 				a.FlushWorker(0)
 				if !a.directSend.Load() {
 					t.Skip("direct SEND unavailable")
@@ -605,7 +617,8 @@ func TestLinuxUringBackpressure(t *testing.T) {
 				}
 			}
 
-			const total, msgLen = 300, 1024
+			const msgLen = 1024
+			const total = sendBatchCap + 44
 			filler := make([]byte, msgLen)
 			filler[0] = 0xff
 			fillers := 0
@@ -633,13 +646,12 @@ func TestLinuxUringBackpressure(t *testing.T) {
 				b := &a.workers[0].batches[0]
 				for i := 0; i < sendBatchCap-1; i++ {
 					a.emit(0, 0, addrA, msgs[i*msgLen:][:msgLen])
-					b.msgs[i].Hdr.Name, b.msgs[i].Hdr.Namelen = nil, 0
+					b.addrs[i].Family = 0 // connected socketpair
 				}
-				// Slot 255 triggers the mid-tick ringSubmit path without an AF_INET name.
+				// The last slot triggers the mid-tick ringSubmit path without
+				// an AF_INET destination.
 				last := sendBatchCap - 1
 				b.iovs[last] = unix.Iovec{Base: &msgs[last*msgLen], Len: msgLen}
-				b.msgs[last].Hdr = unix.Msghdr{Iov: &b.iovs[last], Iovlen: 1}
-				b.msgs[last].Len = 0
 				b.segs[last] = 1
 				b.n = sendBatchCap
 				a.flushBatch(0, 0)
@@ -648,7 +660,7 @@ func TestLinuxUringBackpressure(t *testing.T) {
 				for i := sendBatchCap; i < total; i++ {
 					idx := b.n
 					a.emit(0, 0, addrA, msgs[i*msgLen:][:msgLen])
-					b.msgs[idx].Hdr.Name, b.msgs[idx].Hdr.Namelen = nil, 0
+					b.addrs[idx].Family = 0 // connected socketpair
 				}
 				a.FlushWorker(0)
 			}()
@@ -666,6 +678,21 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			case <-time.After(150 * time.Millisecond):
 			}
 
+			// Direct SEND queued no msghdrs; the EAGAIN path must have
+			// materialised each one it retried through sendmmsg.
+			checkLazyHdr := func() {
+				if !mode.direct {
+					return
+				}
+				b := &a.workers[0].batches[0]
+				for i := 0; i < sendBatchCap; i++ {
+					if b.iovs[i].Base != nil && b.msgs[i].Hdr.Iov == &b.iovs[i] {
+						return
+					}
+				}
+				t.Fatal("EAGAIN backpressure did not materialise a lazy msghdr")
+			}
+
 			if shutdown {
 				a.Stop()
 				select {
@@ -673,6 +700,7 @@ func TestLinuxUringBackpressure(t *testing.T) {
 				case <-time.After(2 * time.Second):
 					t.Fatal("io_uring backpressure did not unblock on Stop")
 				}
+				checkLazyHdr()
 				if dropped, errs := a.SendStats(); dropped != total || errs != 0 {
 					t.Fatalf("SendStats = (%d, %d), want (%d, 0)", dropped, errs, total)
 				}
@@ -725,6 +753,7 @@ func TestLinuxUringBackpressure(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("sender did not finish after draining")
 			}
+			checkLazyHdr()
 			if n, _, err := unix.Recvfrom(fds[1], buf, unix.MSG_DONTWAIT); err != unix.EAGAIN {
 				t.Fatalf("extra datagram after drain (%d, %v)", n, err)
 			}
@@ -738,11 +767,12 @@ func TestLinuxUringBackpressure(t *testing.T) {
 	}
 }
 
-// TestLinuxMidTickAutoFlush256 emits 300 single-datagram messages on one
-// (worker, socket) across both the io_uring and sendmmsg paths, proving the
-// 256-message mid-tick auto-flush delivers every datagram while keeping the
-// worker's scratch and other sockets' batches valid until FlushWorker.
-func TestLinuxMidTickAutoFlush256(t *testing.T) {
+// TestLinuxMidTickAutoFlush512 emits a full batch plus 44 single-datagram
+// messages on one (worker, socket) across both the io_uring and sendmmsg paths,
+// proving the 512-message mid-tick auto-flush delivers every datagram while
+// keeping the worker's scratch valid until FlushWorker. With a ring the flush
+// also submits the other sockets' batches in the same cross-port enter.
+func TestLinuxMidTickAutoFlush512(t *testing.T) {
 	for _, useRing := range []bool{true, false} {
 		name := "sendmmsg"
 		if useRing {
@@ -777,8 +807,10 @@ func TestLinuxMidTickAutoFlush256(t *testing.T) {
 			}
 
 			// Queue a sentinel on socket 1 in worker scratch first: socket 0's
-			// mid-tick flush at 256 must leave both scratch and socket 1 intact.
-			const total, msgLen = 300, 32
+			// mid-tick flush at 512 must leave the scratch intact, and with a
+			// ring it flushes socket 1 in the same enter.
+			const msgLen = 32
+			const total = sendBatchCap + 44
 			sentinel := make([]byte, msgLen)
 			sentinel[0] = 0x7e
 			for k := 1; k < msgLen; k++ {
@@ -789,6 +821,12 @@ func TestLinuxMidTickAutoFlush256(t *testing.T) {
 			a.emit(0, 1, addrs[1], a.scratch[0][off:off+msgLen])
 
 			want := make([][]byte, total)
+			flushAt := sendBatchCap - 1
+			if useRing {
+				// The sentinel on socket 1 also counts toward the aggregate
+				// cap, so the ring cross-port flush fires one message earlier.
+				flushAt = sendBatchCap - 2
+			}
 			for i := 0; i < total; i++ {
 				off := len(a.scratch[0])
 				a.scratch[0] = append(a.scratch[0], make([]byte, msgLen)...)
@@ -801,21 +839,27 @@ func TestLinuxMidTickAutoFlush256(t *testing.T) {
 				cp := append([]byte(nil), m...)
 				want[i] = cp
 				a.emit(0, 0, addrs[0], m)
-				if i == sendBatchCap-1 {
+				if i == flushAt {
 					if a.workers[0].batches[0].n != 0 {
-						t.Fatalf("mid-tick auto-flush did not reset batch 0 at %d", sendBatchCap)
+						t.Fatalf("mid-tick auto-flush did not reset batch 0 at %d", flushAt)
 					}
-					if a.workers[0].batches[1].n != 1 {
-						t.Fatalf("mid-tick auto-flush disturbed batch 1: n=%d", a.workers[0].batches[1].n)
+					// The ring path flushes every socket of the worker; the
+					// sendmmsg path only the socket whose batch is full.
+					want1 := 1
+					if useRing {
+						want1 = 0
 					}
-					if len(a.scratch[0]) != (1+sendBatchCap)*msgLen {
-						t.Fatalf("mid-tick auto-flush reset scratch early: len=%d", len(a.scratch[0]))
+					if got := a.workers[0].batches[1].n; got != want1 {
+						t.Fatalf("mid-tick flush left batch 1 at n=%d, want %d", got, want1)
+					}
+					if want := (i + 2) * msgLen; len(a.scratch[0]) != want {
+						t.Fatalf("mid-tick auto-flush reset scratch early: len=%d, want %d", len(a.scratch[0]), want)
 					}
 				}
 			}
 
-			if got := a.workers[0].batches[0].n; got != total-sendBatchCap {
-				t.Fatalf("batch 0 queued %d after 300 emits, want %d", got, total-sendBatchCap)
+			if got, wantRemain := a.workers[0].batches[0].n, total-(flushAt+1); got != wantRemain {
+				t.Fatalf("batch 0 queued %d after %d emits, want %d", got, total, wantRemain)
 			}
 			if got := len(a.scratch[0]); got != (1+total)*msgLen {
 				t.Fatalf("scratch len = %d before FlushWorker, want %d", got, (1+total)*msgLen)
@@ -1159,14 +1203,15 @@ func TestLinuxUringFixedDirectSend(t *testing.T) {
 	}
 }
 
-// TestLinuxUringIntactTrainAtCap queues 255 plain messages and then a
-// three-segment train as message 256: the batch must stay open until the
+// TestLinuxUringIntactTrainAtCap queues 511 plain messages and then a
+// three-segment train as message 512: the batch must stay open until the
 // train's last segment, so the train is submitted as one intact GSO SQE.
 func TestLinuxUringIntactTrainAtCap(t *testing.T) {
 	a := NewLinuxUDPAdapter(1)
 	a.gso.Store(true)
 	a.stickyGSO.Store(true)
 	a.directSend.Store(true)
+	a.workers[0].issuerTried = true // keep the mock ring; do not upgrade it
 	b := &a.workers[0].batches[0]
 
 	const entries = 1024
@@ -1327,12 +1372,15 @@ func TestLinuxUringDirectSendRejected(t *testing.T) {
 	}
 	a.emit(0, 0, addrA, plain)
 	b := &a.workers[0].batches[0]
-	b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+	b.addrs[0].Family = 0 // connected socketpair
 
 	a.handleCQE(0, &ioUringCqe{Res: -int32(unix.EINVAL)})
 
 	if a.directSend.Load() {
 		t.Fatal("direct send still on after the kernel refused it")
+	}
+	if b.msgs[0].Hdr.Iov == nil {
+		t.Fatal("lazy msghdr was not materialised on the direct-send rejection path")
 	}
 	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
 		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
@@ -1383,13 +1431,16 @@ func TestLinuxUringStickyGSORejection(t *testing.T) {
 		t.Fatalf("queued %d messages, gso=%t, segs=%d; want one %d-segment train",
 			b.n, b.gso, b.segs[0], testTrainSegs)
 	}
-	b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen = nil, 0 // connected socketpair
+	b.addrs[0].Family = 0 // connected socketpair
 
 	a.handleCQE(0, &ioUringCqe{Res: -int32(unix.EIO)})
 
 	if a.gso.Load() || a.core.padSegs.Load() || a.stickyGSO.Load() || a.directSend.Load() {
 		t.Fatalf("after rejection: gso=%t padSegs=%t sticky=%t direct=%t, want all off",
 			a.gso.Load(), a.core.padSegs.Load(), a.stickyGSO.Load(), a.directSend.Load())
+	}
+	if b.msgs[0].Hdr.Iov == nil {
+		t.Fatal("lazy msghdr was not materialised on the GSO rejection path")
 	}
 	got := make([]byte, protocol.DGramMax+1)
 	for seg := 0; seg < testTrainSegs; seg++ {
@@ -1571,5 +1622,231 @@ func TestLinuxUringDisableGSOKeepsStickySplit(t *testing.T) {
 	checkTrain(t, conn, train)
 	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
 		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+}
+
+// TestTxRingDefaultFlags proves the default Start ring uses the multi-thread
+// safe COOP_TASKRUN + NO_SQARRAY flags and that push works with the SQ array
+// gone (SQE i is read directly from sqes[i]).
+func TestTxRingDefaultFlags(t *testing.T) {
+	disabled, err := os.ReadFile("/proc/sys/kernel/io_uring_disabled")
+	if err != nil {
+		t.Skipf("cannot read io_uring_disabled: %v", err)
+	}
+	if s := strings.TrimSpace(string(disabled)); s != "0" {
+		t.Skipf("io_uring disabled by kernel (%s)", s)
+	}
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+
+	r := a.workers[0].ring
+	if r.flags&ioringSetupCoopTaskrun == 0 {
+		t.Fatalf("default ring flags = %#x, want COOP_TASKRUN", r.flags)
+	}
+	if !r.noSqArray || r.sqArray != nil {
+		t.Fatalf("default ring noSqArray=%t sqArray=%v, want NO_SQARRAY active", r.noSqArray, r.sqArray != nil)
+	}
+
+	// A non-direct push must skip the missing array instead of indexing nil.
+	msg := []byte("no-sqarray")
+	b := &a.workers[0].batches[0]
+	b.n = 1
+	b.iovs[0] = unix.Iovec{Base: &msg[0], Len: uint64(len(msg))}
+	b.addrs[0] = unix.RawSockaddrInet4{Family: unix.AF_INET, Addr: [4]byte{127, 0, 0, 1}}
+	b.segs[0] = 1
+	r.push(a, 0, b, 0, false)
+	if r.tail != 1 {
+		t.Fatalf("push left tail=%d, want 1", r.tail)
+	}
+}
+
+// TestLinuxUringBindWorkerThread calls BindWorkerThread from a
+// runtime.LockOSThread-bound goroutine and sends a plain message plus a GSO
+// train through the resulting SINGLE_ISSUER | DEFER_TASKRUN ring. Every
+// datagram must arrive byte-identical with no -EEXIST.
+func TestLinuxUringBindWorkerThread(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(0)})
+	if err != nil {
+		t.Fatalf("DialUDP: %v", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	to := Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	plain := bytes.Repeat([]byte{0x6d}, 77)
+	train := testTrain(21)
+
+	type result struct {
+		single bool
+		flags  uint32
+		queued int
+	}
+	done := make(chan result, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		a.BindWorkerThread(0)
+		r := a.workers[0].ring
+		a.emit(0, 0, to, plain)
+		for seg := 0; seg < testTrainSegs; seg++ {
+			start := seg * protocol.DGramMax
+			end := start + protocol.DGramMax
+			if seg == testTrainSegs-1 {
+				end = start + testTrainLast
+			}
+			a.emit(0, 0, to, train[start:end])
+		}
+		queued := a.workers[0].batches[0].n
+		a.FlushWorker(0)
+		done <- result{r.singleIssuer, r.flags, queued}
+	}()
+	res := <-done
+
+	if !res.single {
+		t.Fatal("BindWorkerThread left the ring without SINGLE_ISSUER")
+	}
+	want := uint32(ioringSetupSingleIssuer | ioringSetupDeferTaskrun | ioringSetupCoopTaskrun)
+	if res.flags&want != want {
+		t.Fatalf("bound ring flags = %#x, want SINGLE|DEFER|COOP", res.flags)
+	}
+	if !a.workers[0].ring.noSqArray {
+		t.Log("kernel refused NO_SQARRAY on the single-issuer ring; fell back")
+	}
+	if res.queued != 2 {
+		t.Fatalf("queued %d messages, want one plain + one train", res.queued)
+	}
+	checkPlainAndTrain(t, conn, plain, train, 21)
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0); -EEXIST would count here", dropped, errs)
+	}
+}
+
+// TestLinuxUringCrossPortMidTickFlush queues 512 single-datagram messages across
+// two sockets of one worker. The aggregate cap must submit every socket in one
+// io_uring_enter, leave the scratch untouched, and deliver all 512 datagrams.
+func TestLinuxUringCrossPortMidTickFlush(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	if err := a.Start(0); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer a.Close()
+	requireRing(t, a)
+	// Keep the ring we wrap below instead of upgrading to a fresh one.
+	a.workers[0].issuerTried = true
+	r := a.workers[0].ring
+	realEnter := r.enter
+	enters := 0
+	r.enter = func(submit, need uint32) unix.Errno {
+		enters++
+		return realEnter(submit, need)
+	}
+
+	const sockets, total, msgLen = 2, 512, 32
+	conns := [sockets]*net.UDPConn{}
+	addrs := [sockets]Addr{}
+	for s := range conns {
+		conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: a.localPort(s)})
+		if err != nil {
+			t.Fatalf("DialUDP %d: %v", s, err)
+		}
+		defer conn.Close()
+		_ = conn.SetReadBuffer(4 << 20)
+		if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		conns[s] = conn
+		addrs[s] = Addr{IP: [4]byte{127, 0, 0, 1}, Port: uint16(conn.LocalAddr().(*net.UDPAddr).Port)}
+	}
+
+	want := [sockets][][]byte{}
+	for i := 0; i < total; i++ {
+		s := i % sockets
+		off := len(a.scratch[0])
+		a.scratch[0] = append(a.scratch[0], make([]byte, msgLen)...)
+		m := a.scratch[0][off : off+msgLen]
+		m[0] = 0x6c // not KindData: each message stays a closed single datagram
+		binary.LittleEndian.PutUint32(m[1:], uint32(i))
+		want[s] = append(want[s], append([]byte(nil), m...))
+		a.emit(0, s, addrs[s], m)
+	}
+
+	if enters != 1 {
+		t.Fatalf("mid-tick flush used %d io_uring_enter calls, want 1", enters)
+	}
+	if got := len(a.scratch[0]); got != total*msgLen {
+		t.Fatalf("scratch len = %d after mid-tick flush, want %d (reset early)", got, total*msgLen)
+	}
+	if got := a.workers[0].queued; got != 0 {
+		t.Fatalf("worker queued = %d after cross-port flush, want 0", got)
+	}
+	for s := range conns {
+		if got := a.workers[0].batches[s].n; got != 0 {
+			t.Fatalf("socket %d batch still holds %d messages after cross-port flush", s, got)
+		}
+	}
+
+	for s := range conns {
+		got := readWire(t, conns[s], total/sockets)
+		for i := range got {
+			if !bytes.Equal(got[i], want[s][i]) {
+				t.Fatalf("socket %d datagram %d differs", s, i)
+			}
+		}
+	}
+	if dropped, errs := a.SendStats(); dropped != 0 || errs != 0 {
+		t.Fatalf("SendStats = (%d, %d), want (0, 0)", dropped, errs)
+	}
+
+	a.FlushWorker(0)
+	if len(a.scratch[0]) != 0 {
+		t.Fatalf("scratch len = %d after FlushWorker, want 0", len(a.scratch[0]))
+	}
+}
+
+// TestTxBatchEnsureHdr checks the lazy header helper every fallback relies on:
+// a destination name for AF_INET, a UDP_SEGMENT cmsg only for a train, and no
+// name for a connected (zero family) socket.
+func TestTxBatchEnsureHdr(t *testing.T) {
+	a := NewLinuxUDPAdapter(1)
+	b := &a.workers[0].batches[0]
+	msg := []byte("ensure")
+	b.iovs[0] = unix.Iovec{Base: &msg[0], Len: uint64(len(msg))}
+	b.addrs[0] = unix.RawSockaddrInet4{Family: unix.AF_INET, Addr: [4]byte{127, 0, 0, 1}, Port: 0x409c}
+	b.segs[0], b.gso = 3, true
+
+	b.ensureHdr(0)
+	h := b.msgs[0].Hdr
+	if h.Name != (*byte)(unsafe.Pointer(&b.addrs[0])) || h.Namelen != unix.SizeofSockaddrInet4 {
+		t.Fatalf("name = %p/%d, want the socket address", h.Name, h.Namelen)
+	}
+	if h.Iov != &b.iovs[0] || h.Iovlen != 1 {
+		t.Fatalf("iovec = %p/%d, want slot 0", h.Iov, h.Iovlen)
+	}
+	if h.Control != &b.cmsg[0] || h.Controllen != uint64(cmsgSpace) {
+		t.Fatalf("control = %p/%d, want the UDP_SEGMENT cmsg", h.Control, h.Controllen)
+	}
+
+	b.segs[0] = 1
+	b.ensureHdr(0)
+	if b.msgs[0].Hdr.Control != nil || b.msgs[0].Hdr.Controllen != 0 {
+		t.Fatalf("single datagram kept control %p/%d", b.msgs[0].Hdr.Control, b.msgs[0].Hdr.Controllen)
+	}
+
+	b.addrs[0].Family = 0
+	b.ensureHdr(0)
+	if b.msgs[0].Hdr.Name != nil || b.msgs[0].Hdr.Namelen != 0 {
+		t.Fatalf("connected socket got name %p/%d", b.msgs[0].Hdr.Name, b.msgs[0].Hdr.Namelen)
 	}
 }
