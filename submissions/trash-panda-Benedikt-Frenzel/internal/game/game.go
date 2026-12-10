@@ -52,9 +52,13 @@ const (
 
 	chatMax = 120
 
-	// Heatmap: 16x16 cells over the 10000-unit world, saturating at 255.
-	heatCells    = 16
-	heatCellSize = terrain.WorldSize / heatCells
+	// Heatmap: 16x16 cells over the 10000-unit world, saturating at 255, and
+	// sampled every heatmapEvery ticks, then delivered over heatmapCohorts
+	// consecutive ticks so the burst is split 4 ways.
+	heatCells      = 16
+	heatCellSize   = terrain.WorldSize / heatCells
+	heatmapEvery   = 100
+	heatmapCohorts = 4
 )
 
 // hatCost is indexed by hat id (0 = none, 1..7), in Caps (SPEC.md §4.1).
@@ -83,6 +87,9 @@ type Game struct {
 
 	frame   []byte // outbound frame scratch, reused for every send
 	density [256]byte
+	// heat holds the 100-tick HEATMAP frame; the same bytes go to every
+	// cohort across the 4 delivery ticks.
+	heat [263]byte
 }
 
 var _ engine.Rules = (*Game)(nil)
@@ -167,12 +174,22 @@ func (g *Game) OnTick(ctx engine.TickContext) {
 			g.emoteUntil[p.Slot] = 0
 		}
 	}
-	if ctx.Tick == 0 || ctx.Tick%100 != 0 {
+	cohort := ctx.Tick % heatmapEvery
+	if cohort >= heatmapCohorts {
 		return
 	}
-	BuildHeatmap(ctx.Players, &g.density)
-	frame := protocol.AppendHeatmap(g.frame[:0], ctx.Tick, &g.density)
-	ctx.Host.BroadcastAll(frame)
+	if cohort == 0 {
+		BuildHeatmap(ctx.Players, &g.density)
+		protocol.AppendHeatmap(g.heat[:0], ctx.Tick, &g.density)
+	}
+	// Every active slot has exactly one cohort, so each player gets the same
+	// sampled frame once per period, spread over 4 ticks.
+	for i := range ctx.Players {
+		p := &ctx.Players[i]
+		if p.Slot&(heatmapCohorts-1) == int(cohort) {
+			ctx.Host.Send(p.Slot, g.heat[:])
+		}
+	}
 }
 
 // ---------------------------------------------------------------- shop

@@ -13,6 +13,7 @@ import (
 type fanWorker struct {
 	id     int
 	start  chan struct{}
+	slots  []int32  // this tick's active players, pre-partitioned by socket
 	gen    uint64   // stamp generation, bumped by 2 per viewer
 	stamp  []uint64 // per slot: generation | player id, sized MaxPlayers
 	next   []uint64 // players to append to the visible set, packed (id<<32 | slot)
@@ -31,6 +32,16 @@ func (e *Engine) fanout() {
 		e.fanPlayers(e.workers[0], e.active)
 		return
 	}
+	// One pass partitions e.active by owning socket, so each worker then walks
+	// only its own players instead of filtering all of them.
+	for _, w := range e.workers {
+		w.slots = w.slots[:0]
+	}
+	for _, slot := range e.active {
+		k := int(e.session[slot]&(transport.MaxPorts-1)) % len(e.workers)
+		w := e.workers[k]
+		w.slots = append(w.slots, slot)
+	}
 	e.fanWG.Add(len(e.workers))
 	for _, w := range e.workers {
 		w.start <- struct{}{}
@@ -41,16 +52,14 @@ func (e *Engine) fanout() {
 func (e *Engine) fanLoop(w *fanWorker) {
 	defer e.poolWG.Done()
 	for range w.start {
-		e.fanPlayers(w, e.active)
+		e.fanPlayers(w, w.slots)
 		e.fanWG.Done()
 	}
 }
 
 func (e *Engine) fanPlayers(w *fanWorker, slots []int32) {
 	for _, slot := range slots {
-		if int(e.session[slot]&(transport.MaxPorts-1))%len(e.workers) == w.id {
-			e.fanPlayer(w, slot)
-		}
+		e.fanPlayer(w, slot)
 	}
 	e.tx.FlushWorker(w.id)
 }
@@ -163,12 +172,14 @@ func (e *Engine) fanPlayer(w *fanWorker, v int32) {
 				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
 				continue
 			}
-			w.stamp[s] = kept | uint64(id)
 			if full {
+				w.stamp[s] = kept | uint64(id)
 				w.next = append(w.next, uint64(id)<<32|uint64(uint32(s)))
 				w.idx = append(w.idx, a+uint32(k))
 				keptN++
 			} else {
+				// The stamp only matters to the full-cycle leave pass; off
+				// cycle the player is already in e.vis[v], so skip the rewrite.
 				w.idx = append(w.idx, a+uint32(k))
 			}
 		}

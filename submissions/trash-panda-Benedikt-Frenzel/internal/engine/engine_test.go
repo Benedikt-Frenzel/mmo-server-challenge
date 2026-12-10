@@ -591,6 +591,56 @@ func TestVisibilityNearEveryTick(t *testing.T) {
 	}
 }
 
+// TestNearOnlyStampSkip runs the partitioned multi-worker path through
+// off-cycle ticks: a new near entrant still needs INFO, an existing near player
+// stays visible without one, and the full-cycle leave pass still drops a
+// player that moves beyond the keep radius.
+func TestNearOnlyStampSkip(t *testing.T) {
+	h := newHarnessWorkers(t, 4)
+	defer h.e.Close()
+	a := h.addClient()
+	b := h.addClient()
+	h.join(a)
+	h.join(b)
+	sa, sb := h.slot(a), h.slot(b)
+	h.e.vis[sa] = h.e.vis[sa][:0]
+	h.e.vis[sb] = h.e.vis[sb][:0]
+	idB := h.e.id[sb]
+	h.e.x[sa], h.e.y[sa] = 1000, 1000
+	h.e.x[sb], h.e.y[sb] = 9000, 9000
+
+	stepOffCycle(h, sa)
+	h.e.x[sb], h.e.y[sb] = 1030, 1000
+	if fs := framesFor(h.step(), a.session); !infoBeforeState(fs, idB) || !stateHas(fs, idB) {
+		t.Fatalf("off-cycle near entry without INFO before STATE: %v", opsOf(fs))
+	}
+
+	// Two cycles parked near: STATE every tick, INFO only on entry, no LEAVE.
+	infoSeen := 0
+	for i := 0; i < 2*farEvery; i++ {
+		fs := framesFor(h.step(), a.session)
+		if !stateHas(fs, idB) {
+			t.Fatalf("tick %d: near player missing from STATE", h.e.tick-1)
+		}
+		if leaveHas(fs, idB) {
+			t.Fatalf("tick %d: near player left view", h.e.tick-1)
+		}
+		infoSeen += countOp(fs, protocol.OpInfo)
+	}
+	if infoSeen != 0 {
+		t.Fatalf("INFO sent %d more times while parked near", infoSeen)
+	}
+
+	h.e.x[sb] = 1200 // beyond the 151-unit keep radius
+	fs, _, ok := stepUntilLeave(h, a.session, idB)
+	if !ok {
+		t.Fatal("no LEAVE after leaving the keep radius")
+	}
+	if stateHas(fs, idB) {
+		t.Fatal("LEAVE tick still carries STATE")
+	}
+}
+
 func TestVisibilityFarStagger(t *testing.T) {
 	h := newHarness(t)
 	a := h.addClient()
@@ -1647,7 +1697,7 @@ func (tx *fanoutCoverageTransport) SendTickBatch(worker int, session, tick uint3
 // snapshot per tick from the worker assigned to its socket, including worker
 // counts that leave several sockets per worker.
 func TestFanoutSocketOwnership(t *testing.T) {
-	for _, workers := range []int{3, 4} {
+	for _, workers := range []int{1, 3, 4, 8} {
 		t.Run(strconv.Itoa(workers), func(t *testing.T) { testFanoutSocketOwnership(t, workers) })
 	}
 }

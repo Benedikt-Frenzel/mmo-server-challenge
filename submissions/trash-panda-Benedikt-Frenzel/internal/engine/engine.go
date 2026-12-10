@@ -242,10 +242,14 @@ func New(cfg Config, m *terrain.Map, tx transport.Transport, rules Rules) *Engin
 	// A viewer's index/record scratch holds every active player at worst, so
 	// size it once: growing it during the first packed tick would allocate.
 	unrelCap := n*protocol.StateRecordSize + (n/stateFrameRecords+1)*9 + 32
+	// Even a skewed socket hash stays under this in practice; a larger batch
+	// grows the slice once and the capacity then holds.
+	slotCap := max(16, n/cfg.Workers+16)
 	for i := range e.workers {
 		e.workers[i] = &fanWorker{
 			id:     i,
 			start:  make(chan struct{}, 1),
+			slots:  make([]int32, 0, slotCap),
 			stamp:  make([]uint64, n),
 			next:   make([]uint64, 0, 64),
 			leaves: make([]uint32, 0, 64),

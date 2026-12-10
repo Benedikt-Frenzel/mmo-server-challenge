@@ -561,38 +561,66 @@ func TestEmoteExpiry(t *testing.T) {
 
 // ---------------------------------------------------------------- heatmap
 
-func TestHeatmapAtTick100(t *testing.T) {
+// TestHeatmapStaggeredDelivery checks one 100-tick sample goes out unchanged to
+// every active player, split across 4 cohorts, with no single-tick flood.
+func TestHeatmapStaggeredDelivery(t *testing.T) {
 	g, _, h := newGame(t)
-	players := []engine.PlayerExt{
-		{Slot: 0, X: 0, Y: 0},
-		{Slot: 1, X: 9999, Y: 9999},
-		{Slot: 2, X: 312.5, Y: 937.5},
+	players := make([]engine.PlayerExt, 8)
+	for i := range players {
+		players[i] = engine.PlayerExt{Slot: i, X: float32(i) * 1200, Y: 500}
 	}
-	ctx := engine.TickContext{Tick: 100, Host: h, Players: players}
-	g.OnTick(ctx)
-	if len(h.all) != 1 {
-		t.Fatalf("heatmap frames = %d, want 1", len(h.all))
+	deliver := func(tick uint32) map[int][]byte {
+		h.sent = h.sent[:0]
+		g.OnTick(engine.TickContext{Tick: tick, Host: h, Players: players})
+		out := make(map[int][]byte, len(h.sent))
+		for _, f := range h.sent {
+			out[f.slot] = f.frame
+		}
+		return out
 	}
-	f := decode(t, h.all[0])
-	if f.Opcode != protocol.ExtHeatmap || binary.LittleEndian.Uint32(f.Payload) != 100 {
-		t.Fatalf("heatmap frame = %#x tick %d", f.Opcode, binary.LittleEndian.Uint32(f.Payload))
+	const periods = 2
+	seen := make([]int, len(players))
+	ref := make(map[uint32][]byte)
+	for tick := uint32(0); tick < periods*heatmapEvery; tick++ {
+		got := deliver(tick)
+		cohort := tick % heatmapEvery
+		if cohort >= heatmapCohorts {
+			if len(got) != 0 {
+				t.Fatalf("tick %d: %d heatmap frames outside the cohort window", tick, len(got))
+			}
+			continue
+		}
+		if want := len(players) / heatmapCohorts; len(got) != want {
+			t.Fatalf("tick %d: %d heatmap frames, want one cohort of %d", tick, len(got), want)
+		}
+		sample := tick / heatmapEvery * heatmapEvery
+		for slot, frame := range got {
+			if slot&(heatmapCohorts-1) != int(cohort) {
+				t.Fatalf("tick %d: slot %d sent in cohort %d", tick, slot, cohort)
+			}
+			f := decode(t, frame)
+			if f.Opcode != protocol.ExtHeatmap || binary.LittleEndian.Uint32(f.Payload) != sample {
+				t.Fatalf("tick %d: opcode %#x sample tick %d, want heatmap %d",
+					tick, f.Opcode, binary.LittleEndian.Uint32(f.Payload), sample)
+			}
+			prev, ok := ref[sample]
+			if !ok {
+				ref[sample] = frame
+			} else if !bytes.Equal(prev, frame) {
+				t.Fatalf("tick %d: slot %d got a different frame for sample %d", tick, slot, sample)
+			}
+			seen[slot]++
+		}
 	}
-	density := f.Payload[4:]
-	if len(density) != 256 {
-		t.Fatalf("density length %d, want 256", len(density))
+	for slot, n := range seen {
+		if n != periods {
+			t.Fatalf("slot %d got the heatmap %d times over %d periods, want %d", slot, n, periods, periods)
+		}
 	}
-	if density[0] != 1 || density[15*16+15] != 1 || density[16] != 1 {
-		t.Fatalf("density = cell0 %d, cell255 %d, cell16 %d; want 1 each",
-			density[0], density[15*16+15], density[16])
-	}
-
-	g.OnTick(engine.TickContext{Tick: 101, Host: h, Players: players})
-	if len(h.all) != 1 {
-		t.Fatal("heatmap sent off the 100-tick schedule")
-	}
-	g.OnTick(engine.TickContext{Tick: 200, Host: h, Players: players})
-	if len(h.all) != 2 {
-		t.Fatal("heatmap missing at tick 200")
+	var want [256]byte
+	BuildHeatmap(players, &want)
+	if got := decode(t, ref[0]).Payload[4:]; !bytes.Equal(got, want[:]) {
+		t.Fatal("delivered density differs from the sampled crowd")
 	}
 }
 
